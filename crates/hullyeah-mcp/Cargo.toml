@@ -1,0 +1,13 @@
+[package]
+name = "hullyeah-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hullyeah-mcp"
+path = "src/main.rs"
+
+[dependencies]
+hullyeah-core = { path = "../hullyeah-core" }
+hullyeah-lang = { path = "../hullyeah-lang" }

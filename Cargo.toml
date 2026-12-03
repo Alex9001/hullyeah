@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hullyeah-core",
+    "crates/hullyeah-lang",
+    "crates/hullyeah-cli",
+    "crates/hullyeah-mcp",
+    "crates/hullyeah-wasm",
+]
+default-members = [
+    "crates/hullyeah-core",
+    "crates/hullyeah-lang",
+    "crates/hullyeah-cli",
+    "crates/hullyeah-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wrong-nebula/hullyeah"
+homepage = "https://github.com/wrong-nebula/hullyeah"
+description = "Zero-dependency pure-Rust/WASM headless 3D scan & GenAI mesh conditioner, repair, QEM decimation, UV atlas, LOD & convex collision hull engine for AI agents."
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

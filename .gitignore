@@ -1,0 +1,12 @@
+/target
+.DS_Store
+*.glb
+*.obj
+*.stl
+*.usda
+*.tscn
+*.png
+*.svg
+*.log
+__pycache__/
+*.pyc

@@ -1,0 +1,27 @@
+---
+name: hullyeah
+description: Condition, repair, decimate, UV-pack, generate LODs, and compute convex collision hulls for raw 3D scan / GenAI meshes (.glb, .obj, .stl) in milliseconds using Hullyeah (`hullyeah-3d`, pure-Rust/WASM). Use whenever a task involves turning messy Tripo/Meshy/Rodin/photogrammetry meshes into watertight, grounded, game-engine-ready assets for Unreal, Godot, Unity, or Three.js.
+---
+
+# Hullyeah (`hullyeah-3d`) — Headless 3D Mesh Conditioner & Convex Hull Engine
+
+Zero-dependency pure-Rust/WASM headless mesh pipeline (`eval`, `inspect`, `tx`, `export`).
+
+## MCP Setup (Zero-Install)
+```json
+{
+  "mcpServers": {
+    "hullyeah": {
+      "command": "npx",
+      "args": ["-y", "-p", "hullyeah-3d", "hullyeah-3d-mcp"]
+    }
+  }
+}
+```
+
+## `Hullyeah-Pipe` v0.1 Quick Reference (Z-up meters; Y-up auto-converted on `.glb`/`.tscn`)
+- **Sources:** `load("mesh.glb" | ".obj" | ".stl")` · `scan_fixture("statue"|"arch"|"chair"|"rock"|"crate", subdiv=, noise=, holes=, floaters=, flip=, scale=)`
+- **Repair:** `| weld(eps=1e-4)` · `| keep_largest(1)` · `| prune_small(min_ratio=0.01)` · `| fix_normals()` · `| fill_holes(max_edges=64)` · `| normalize(height=1.8, center=true, ground=true)`
+- **Optimize:** `| decimate(tris=1000)` (Garland-Heckbert QEM) · `| lod(0.5, 0.25)` · `| uv_pack(angle=45, margin=0.01)`
+- **Collision:** `| decompose(max_hulls=8, concavity=0.08, max_verts=32)` (CoACD-style recursive convex hull decomposition)
+- **Strict Contracts:** `assert watertight`, `assert grounded`, `assert components == 1`, `assert tris <= N`, `assert hulls <= K`, `assert concavity <= R`, `assert uv_coverage >= R`

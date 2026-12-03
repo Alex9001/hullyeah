@@ -1,0 +1,529 @@
+use std::collections::{HashMap, VecDeque};
+use crate::math::{Aabb, Vec2, Vec3};
+
+#[derive(Debug, Clone)]
+pub struct Mesh {
+    pub name: String,
+    pub verts: Vec<Vec3>,
+    pub tris: Vec<[usize; 3]>,
+    /// Optional per-triangle corner UVs `[u0, u1, u2]` in `[0, 1]^2`.
+    pub uvs: Vec<[Vec2; 3]>,
+}
+
+impl Default for Mesh {
+    fn default() -> Self {
+        Self::new("mesh")
+    }
+}
+
+impl Mesh {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            verts: Vec::new(),
+            tris: Vec::new(),
+            uvs: Vec::new(),
+        }
+    }
+
+    pub fn aabb(&self) -> Aabb {
+        let mut bb = Aabb::empty();
+        for &v in &self.verts {
+            bb.expand(v);
+        }
+        bb
+    }
+
+    pub fn has_uvs(&self) -> bool {
+        !self.tris.is_empty() && self.uvs.len() == self.tris.len()
+    }
+
+    pub fn tri_normal(&self, t: [usize; 3]) -> Vec3 {
+        let a = self.verts[t[0]];
+        let b = self.verts[t[1]];
+        let c = self.verts[t[2]];
+        (b - a).cross(c - a).norm()
+    }
+
+    pub fn tri_area(&self, t: [usize; 3]) -> f64 {
+        let a = self.verts[t[0]];
+        let b = self.verts[t[1]];
+        let c = self.verts[t[2]];
+        0.5 * (b - a).cross(c - a).len()
+    }
+
+    pub fn signed_volume(&self) -> f64 {
+        let mut v6 = 0.0;
+        for &t in &self.tris {
+            let a = self.verts[t[0]];
+            let b = self.verts[t[1]];
+            let c = self.verts[t[2]];
+            v6 += a.dot(b.cross(c));
+        }
+        v6 / 6.0
+    }
+
+    pub fn surface_area(&self) -> f64 {
+        self.tris.iter().map(|&t| self.tri_area(t)).sum()
+    }
+
+    pub fn stats(&self) -> MeshStats {
+        let bb = self.aabb();
+        let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::with_capacity(self.tris.len() * 2);
+        let mut directed: HashMap<(usize, usize), usize> = HashMap::with_capacity(self.tris.len() * 3);
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); self.tris.len()];
+        let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(self.tris.len() * 2);
+        let mut degenerate_tris = 0usize;
+
+        for (ti, &t) in self.tris.iter().enumerate() {
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] || self.tri_area(t) < 1e-10 {
+                degenerate_tris += 1;
+            }
+            let es = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
+            for (u, v) in es {
+                *directed.entry((u, v)).or_insert(0) += 1;
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+                edge_tris.entry(key).or_default().push(ti);
+            }
+        }
+
+        let mut boundary_edges = 0usize;
+        let mut non_manifold_edges = 0usize;
+        let mut winding_conflicts = 0usize;
+
+        for (&(u, v), &cnt) in &edge_counts {
+            if cnt == 1 {
+                boundary_edges += 1;
+            } else if cnt > 2 {
+                non_manifold_edges += 1;
+            } else if cnt == 2 {
+                let fwd = directed.get(&(u, v)).copied().unwrap_or(0);
+                let rev = directed.get(&(v, u)).copied().unwrap_or(0);
+                if !(fwd == 1 && rev == 1) {
+                    winding_conflicts += 1;
+                }
+            }
+        }
+
+        for tris in edge_tris.values() {
+            if tris.len() == 2 {
+                adj[tris[0]].push(tris[1]);
+                adj[tris[1]].push(tris[0]);
+            }
+        }
+
+        let mut visited = vec![false; self.tris.len()];
+        let mut components = 0usize;
+        let mut q = VecDeque::new();
+        for i in 0..self.tris.len() {
+            if visited[i] {
+                continue;
+            }
+            components += 1;
+            visited[i] = true;
+            q.push_back(i);
+            while let Some(u) = q.pop_front() {
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+
+        // Count unique referenced vertices for Euler characteristic
+        let mut used = vec![false; self.verts.len()];
+        for &t in &self.tris {
+            used[t[0]] = true;
+            used[t[1]] = true;
+            used[t[2]] = true;
+        }
+        let v_used = used.iter().filter(|&&b| b).count();
+        let e_cnt = edge_counts.len();
+        let f_cnt = self.tris.len();
+        let euler = v_used as isize - e_cnt as isize + f_cnt as isize;
+        let watertight = f_cnt >= 4
+            && boundary_edges == 0
+            && non_manifold_edges == 0
+            && winding_conflicts == 0
+            && degenerate_tris == 0;
+        let genus = if watertight && components == 1 {
+            Some(((2 - euler) / 2).max(0))
+        } else {
+            None
+        };
+        let signed_vol = self.signed_volume();
+        let grounded = bb.is_valid() && bb.min.z.abs() <= 0.02;
+
+        MeshStats {
+            verts: v_used,
+            tris: f_cnt,
+            edges: e_cnt,
+            boundary_edges,
+            non_manifold_edges,
+            winding_conflicts,
+            degenerate_tris,
+            components,
+            watertight,
+            euler,
+            genus,
+            signed_volume: signed_vol,
+            surface_area: self.surface_area(),
+            bbox: bb,
+            grounded,
+            has_uvs: self.has_uvs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MeshStats {
+    pub verts: usize,
+    pub tris: usize,
+    pub edges: usize,
+    pub boundary_edges: usize,
+    pub non_manifold_edges: usize,
+    pub winding_conflicts: usize,
+    pub degenerate_tris: usize,
+    pub components: usize,
+    pub watertight: bool,
+    pub euler: isize,
+    pub genus: Option<isize>,
+    pub signed_volume: f64,
+    pub surface_area: f64,
+    pub bbox: Aabb,
+    pub grounded: bool,
+    pub has_uvs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConvexHull {
+    pub name: String,
+    pub verts: Vec<Vec3>,
+    pub tris: Vec<[usize; 3]>,
+    pub volume: f64,
+    pub aabb: Aabb,
+}
+
+#[derive(Debug, Clone)]
+pub struct HullReport {
+    pub hulls: Vec<ConvexHull>,
+    pub total_hull_volume: f64,
+    pub mesh_volume: f64,
+    pub concavity_ratio: f64,
+    pub max_verts_per_hull: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct UvReport {
+    pub charts: usize,
+    pub coverage: f64,
+    pub overlapping_charts: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssetState {
+    pub mesh: Mesh,
+    pub lods: Vec<(String, Mesh)>,
+    pub hull_report: Option<HullReport>,
+    pub uv_report: Option<UvReport>,
+}
+
+impl Default for AssetState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AssetState {
+    pub fn new() -> Self {
+        Self {
+            mesh: Mesh::new("asset"),
+            lods: Vec::new(),
+            hull_report: None,
+            uv_report: None,
+        }
+    }
+}
+
+/// Deterministic PRNG (xorshift64) for reproducible GenAI/scan stress fixtures (zero external crates).
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+}
+
+/// Append a subdivided axis-aligned closed box (`nx x ny x nz` grid per face) into `mesh`.
+/// Using subdivided grids produces realistic multi-thousand-triangle concave meshes for testing
+/// QEM decimation, UV packing, hole filling, and convex hull decomposition.
+fn append_subdiv_box(
+    mesh: &mut Mesh,
+    min: Vec3,
+    max: Vec3,
+    sub_x: usize,
+    sub_y: usize,
+    sub_z: usize,
+) {
+    let mut add_grid = |o: Vec3, u_dir: Vec3, v_dir: Vec3, nu: usize, nv: usize| {
+        let base = mesh.verts.len();
+        for iv in 0..=nv {
+            let fv = iv as f64 / nv as f64;
+            for iu in 0..=nu {
+                let fu = iu as f64 / nu as f64;
+                mesh.verts.push(o + u_dir * fu + v_dir * fv);
+            }
+        }
+        let stride = nu + 1;
+        for iv in 0..nv {
+            for iu in 0..nu {
+                let i00 = base + iv * stride + iu;
+                let i10 = i00 + 1;
+                let i01 = i00 + stride;
+                let i11 = i01 + 1;
+                mesh.tris.push([i00, i10, i11]);
+                mesh.tris.push([i00, i11, i01]);
+            }
+        }
+    };
+
+    let dx = Vec3::new(max.x - min.x, 0.0, 0.0);
+    let dy = Vec3::new(0.0, max.y - min.y, 0.0);
+    let dz = Vec3::new(0.0, 0.0, max.z - min.z);
+
+    // +Z top (normal +Z: dx x dy)
+    add_grid(Vec3::new(min.x, min.y, max.z), dx, dy, sub_x, sub_y);
+    // -Z bottom (normal -Z: dy x dx)
+    add_grid(Vec3::new(min.x, min.y, min.z), dy, dx, sub_y, sub_x);
+    // +X east (normal +X: dy x dz)
+    add_grid(Vec3::new(max.x, min.y, min.z), dy, dz, sub_y, sub_z);
+    // -X west (normal -X: dz x dy)
+    add_grid(Vec3::new(min.x, min.y, min.z), dz, dy, sub_z, sub_y);
+    // +Y north (normal +Y: dz x dx)
+    add_grid(Vec3::new(min.x, max.y, min.z), dz, dx, sub_z, sub_x);
+    // -Y south (normal -Y: dx x dz)
+    add_grid(Vec3::new(min.x, min.y, min.z), dx, dz, sub_x, sub_z);
+}
+
+/// Generate a realistic messy GenAI / photogrammetry stress-test fixture (`chair`, `arch`,
+/// `statue`, `crate`, `rock`) with optional vertex noise, un-welded seams, open holes,
+/// stray floating debris shards, flipped triangles, and off-scale raw coordinates!
+pub fn generate_scan_fixture(
+    kind: &str,
+    subdiv: usize,
+    noise: f64,
+    holes: usize,
+    floaters: usize,
+    flip_pct: f64,
+    scale_raw: f64,
+) -> Result<Mesh, String> {
+    let s = subdiv.clamp(2, 24);
+    let mut mesh = Mesh::new(kind);
+    let mut rng = Rng::new(0xC0FFEE_5EED ^ (s as u64));
+
+    match kind.to_ascii_lowercase().as_str() {
+        "chair" => {
+            // Concave L-shaped throne/chair: seat + tall backrest + 4 legs (merged via weld)
+            // Build as a single connected grid-compatible concave solid or multi-part shell
+            // Seat (z: 0.45..0.55)
+            append_subdiv_box(&mut mesh, Vec3::new(-0.35, -0.35, 0.45), Vec3::new(0.35, 0.35, 0.55), s, s, 2);
+            // Backrest (y: 0.25..0.35, z: 0.55..1.15)
+            append_subdiv_box(&mut mesh, Vec3::new(-0.35, 0.25, 0.55), Vec3::new(0.35, 0.35, 1.15), s, 2, s);
+            // 4 legs
+            for &(lx, ly) in &[(-0.32, -0.32), (0.24, -0.32), (-0.32, 0.24), (0.24, 0.24)] {
+                append_subdiv_box(&mut mesh, Vec3::new(lx, ly, 0.0), Vec3::new(lx + 0.08, ly + 0.08, 0.45), 2, 2, s);
+            }
+        }
+        "arch" | "bridge" => {
+            // Single connected watertight concave U-arch built on a clean 3D block grid
+            // (left pillar + right pillar + top lintel with zero internal shared faces!)
+            // Grid cells: X in 0..4 (0=left pillar, 1..3=doorway gap, 3=right pillar), Z in 0..4 (0..3=pillars, 3=lintel)
+            let xs = [-1.2, -0.6, 0.0, 0.6, 1.2];
+            let ys = [-0.4, 0.0, 0.4];
+            let zs = [0.0, 0.6, 1.2, 1.8, 2.3];
+            let filled = |ix: usize, iz: usize| -> bool {
+                iz == 3 || ix == 0 || ix == 3
+            };
+            let add_quad = |m: &mut Mesh, a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+                // Subdivide quad into 2x2 for rich decimation testing
+                let sub = 2usize;
+                let base = m.verts.len();
+                for iv in 0..=sub {
+                    let fv = iv as f64 / sub as f64;
+                    let p0 = a + (d - a) * fv;
+                    let p1 = b + (c - b) * fv;
+                    for iu in 0..=sub {
+                        let fu = iu as f64 / sub as f64;
+                        m.verts.push(p0 + (p1 - p0) * fu);
+                    }
+                }
+                let st = sub + 1;
+                for iv in 0..sub {
+                    for iu in 0..sub {
+                        let i00 = base + iv * st + iu;
+                        m.tris.push([i00, i00 + 1, i00 + st + 1]);
+                        m.tris.push([i00, i00 + st + 1, i00 + st]);
+                    }
+                }
+            };
+            for ix in 0..4 {
+                for iy in 0..2 {
+                    for iz in 0..4 {
+                        if !filled(ix, iz) { continue; }
+                        let (x0, x1) = (xs[ix], xs[ix + 1]);
+                        let (y0, y1) = (ys[iy], ys[iy + 1]);
+                        let (z0, z1) = (zs[iz], zs[iz + 1]);
+                        // Emit only exterior faces where neighbor cell is empty
+                        if ix == 0 || !filled(ix - 1, iz) {
+                            add_quad(&mut mesh, Vec3::new(x0, y1, z0), Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1));
+                        }
+                        if ix == 3 || !filled(ix + 1, iz) {
+                            add_quad(&mut mesh, Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x1, y0, z1));
+                        }
+                        if iy == 0 {
+                            add_quad(&mut mesh, Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1));
+                        }
+                        if iy == 1 {
+                            add_quad(&mut mesh, Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0), Vec3::new(x0, y1, z1), Vec3::new(x1, y1, z1));
+                        }
+                        if iz == 0 || !filled(ix, iz - 1) {
+                            add_quad(&mut mesh, Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y0, z0), Vec3::new(x0, y0, z0));
+                        }
+                        if iz == 3 || !filled(ix, iz + 1) {
+                            add_quad(&mut mesh, Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1));
+                        }
+                    }
+                }
+            }
+        }
+        "rock" | "statue" => {
+            // Subdivided icosahedron / displaced organic mesh (single closed watertight manifold before damage!)
+            let rings = (s * 2).max(8);
+            let segs = (s * 3).max(12);
+            let mut pts: Vec<Vec3> = Vec::new();
+            pts.push(Vec3::new(0.0, 0.0, 1.0)); // top pole (0)
+            for r in 1..rings {
+                let phi = std::f64::consts::PI * (r as f64) / (rings as f64);
+                let sp = phi.sin();
+                let cp = phi.cos();
+                for k in 0..segs {
+                    let th = 2.0 * std::f64::consts::PI * (k as f64) / (segs as f64);
+                    // Organic displacement (statue waist/head silhouette or craggy rock)
+                    let rad = if kind.eq_ignore_ascii_case("statue") {
+                        0.45 + 0.22 * (3.0 * phi).sin() + 0.08 * (2.0 * th).cos() * sp
+                    } else {
+                        0.85 + 0.18 * (3.0 * th + 2.0 * phi).sin() * sp + 0.10 * (5.0 * phi).cos()
+                    };
+                    let z_scale = if kind.eq_ignore_ascii_case("statue") { 1.4 } else { 0.9 };
+                    pts.push(Vec3::new(rad * sp * th.cos(), rad * sp * th.sin(), rad * cp * z_scale));
+                }
+            }
+            let bot_idx = pts.len();
+            pts.push(Vec3::new(0.0, 0.0, -1.0));
+            mesh.verts = pts;
+
+            // Top cap
+            for k in 0..segs {
+                let k1 = (k + 1) % segs;
+                mesh.tris.push([0, 1 + k, 1 + k1]);
+            }
+            // Middle quads
+            for r in 0..(rings - 2) {
+                let row0 = 1 + r * segs;
+                let row1 = 1 + (r + 1) * segs;
+                for k in 0..segs {
+                    let k1 = (k + 1) % segs;
+                    mesh.tris.push([row0 + k, row1 + k, row1 + k1]);
+                    mesh.tris.push([row0 + k, row1 + k1, row0 + k1]);
+                }
+            }
+            // Bottom cap
+            let last_row = 1 + (rings - 2) * segs;
+            for k in 0..segs {
+                let k1 = (k + 1) % segs;
+                mesh.tris.push([last_row + k, bot_idx, last_row + k1]);
+            }
+        }
+        "crate" | "box" => {
+            append_subdiv_box(&mut mesh, Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 1.0), s, s, s);
+        }
+        other => return Err(format!("unknown scan fixture '{other}' (use rock, statue, arch, chair, crate)")),
+    }
+
+    // Weld base procedural seam vertices before applying realistic scan noise/holes/debris
+    crate::repair::weld(&mut mesh, 1e-6);
+
+    // Apply scan vertex noise
+    if noise > 0.0 {
+        for v in &mut mesh.verts {
+            v.x += (rng.next_f64() - 0.5) * 2.0 * noise;
+            v.y += (rng.next_f64() - 0.5) * 2.0 * noise;
+            v.z += (rng.next_f64() - 0.5) * 2.0 * noise;
+        }
+    }
+
+    // Punch deliberate scan holes by dropping well-spaced triangles
+    if holes > 0 && mesh.tris.len() > holes * 4 {
+        let step = (mesh.tris.len() / holes.max(1)).max(3);
+        let mut keep = vec![true; mesh.tris.len()];
+        for h in 0..holes {
+            let idx = (h * step + 1) % mesh.tris.len();
+            keep[idx] = false;
+        }
+        let mut new_tris = Vec::with_capacity(mesh.tris.len());
+        for (i, t) in mesh.tris.into_iter().enumerate() {
+            if keep[i] {
+                new_tris.push(t);
+            }
+        }
+        mesh.tris = new_tris;
+    }
+
+    // Flip a percentage of triangle windings (simulates raw GenAI inconsistent normals)
+    if flip_pct > 0.0 {
+        for t in &mut mesh.tris {
+            if rng.next_f64() < flip_pct {
+                t.swap(1, 2);
+            }
+        }
+    }
+
+    // Add stray floating photogrammetry debris tetrahedra outside the main mesh
+    for f in 0..floaters {
+        let angle = (f as f64) * 1.618 * std::f64::consts::TAU;
+        let c = Vec3::new(angle.cos() * 2.1, angle.sin() * 2.1, 0.4 + 0.5 * rng.next_f64());
+        let r = 0.03 + 0.02 * rng.next_f64();
+        let b = mesh.verts.len();
+        mesh.verts.push(c + Vec3::new(0.0, 0.0, r));
+        mesh.verts.push(c + Vec3::new(r, 0.0, -r));
+        mesh.verts.push(c + Vec3::new(-r, r, -r));
+        mesh.verts.push(c + Vec3::new(-r, -r, -r));
+        mesh.tris.push([b, b + 1, b + 2]);
+        mesh.tris.push([b, b + 2, b + 3]);
+        mesh.tris.push([b, b + 3, b + 1]);
+        mesh.tris.push([b + 1, b + 3, b + 2]);
+    }
+
+    // Simulate unnormalized GenAI / raw scanner offset & scale (e.g., cm or floating off origin)
+    if (scale_raw - 1.0).abs() > 1e-6 {
+        let shift = Vec3::new(1.3, -0.7, 0.45);
+        for v in &mut mesh.verts {
+            *v = (*v + shift) * scale_raw;
+        }
+    }
+
+    Ok(mesh)
+}

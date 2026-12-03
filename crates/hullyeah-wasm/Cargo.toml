@@ -1,0 +1,12 @@
+[package]
+name = "hullyeah-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hullyeah-core = { path = "../hullyeah-core" }
+hullyeah-lang = { path = "../hullyeah-lang" }

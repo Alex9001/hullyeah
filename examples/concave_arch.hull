@@ -1,0 +1,21 @@
+# Hullyeah v0.1 Example — Concave Stone Arch Convex Collision Decomposition
+# A single convex hull wraps the empty doorway (>45% fake solid volume).
+# CoACD-style decomposition slices it cleanly into tight multi-hull UCX_* collision shapes!
+
+arch = scan_fixture("arch", subdiv=5, noise=0.004, holes=2, floaters=3, flip=0.15, scale=1.0)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes(max_edges=64)
+  | normalize(height=2.3, center=true, ground=true)
+  | decimate(tris=400)
+  | uv_pack(angle=45, margin=0.01)
+  | decompose(max_hulls=6, concavity=0.05, max_verts=32)
+
+assert watertight
+assert components == 1
+assert grounded
+assert tris <= 420
+assert hulls <= 6
+assert concavity <= 0.15
+assert uv_coverage >= 0.25

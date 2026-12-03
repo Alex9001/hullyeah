@@ -1,0 +1,84 @@
+{
+  "name": "hullyeah-3d",
+  "version": "0.1.0",
+  "description": "Zero-dependency pure-Rust/WASM headless 3D scan & GenAI mesh conditioner, repair, Garland-Heckbert QEM decimation, UV atlas, LOD & CoACD-style convex collision hull engine for AI agents — CLI, WASM library, and MCP server.",
+  "license": "MIT OR Apache-2.0",
+  "author": "wrong-nebula",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "workerd": "./lib/edge.mjs",
+      "edge-light": "./lib/edge.mjs",
+      "fastly": "./lib/edge.mjs",
+      "browser": "./lib/edge.mjs",
+      "node": "./lib/index.mjs",
+      "default": "./lib/index.mjs"
+    },
+    "./edge": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/edge.mjs"
+    },
+    "./wasm": "./wasm/hullyeah.wasm",
+    "./hullyeah.wasm": "./wasm/hullyeah.wasm"
+  },
+  "bin": {
+    "hullyeah": "bin/hullyeah.mjs",
+    "hullyeah-3d": "bin/hullyeah.mjs",
+    "hullyeah-mcp": "bin/hullyeah-mcp.mjs",
+    "hullyeah-3d-mcp": "bin/hullyeah-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "wasm/hullyeah.wasm",
+    "grammar/hullyeah_pipe.gbnf",
+    "SKILL.md",
+    "AGENTS.md",
+    "llms.txt",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --profile wasm-release --target wasm32-unknown-unknown -p hullyeah-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/hullyeah_wasm.wasm wasm/hullyeah.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/hullyeah.wasm -o wasm/hullyeah.wasm || true)",
+    "test": "node tests/npm_smoke.mjs"
+  },
+  "keywords": [
+    "3d",
+    "mesh",
+    "convex-hull",
+    "coacd",
+    "vhacd",
+    "collision",
+    "decimation",
+    "qem",
+    "uv-unwrap",
+    "lod",
+    "glb",
+    "gltf",
+    "usd",
+    "usda",
+    "godot",
+    "tscn",
+    "genai-3d",
+    "mcp",
+    "ai-agents",
+    "wasm",
+    "rust",
+    "hullyeah"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wrong-nebula/hullyeah.git"
+  },
+  "homepage": "https://github.com/wrong-nebula/hullyeah#readme",
+  "bugs": {
+    "url": "https://github.com/wrong-nebula/hullyeah/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {}
+}

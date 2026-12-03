@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Run Rust test suite
+        run: cargo test --workspace --exclude hullyeah-wasm
+      - name: Build stripped native release binaries
+        run: RUSTFLAGS="--remap-path-prefix=$HOME=/home" cargo build --release && ls -lh target/release/hullyeah target/release/hullyeah-mcp
+      - name: Build WASM & run Node smoke tests
+        run: npm run build:wasm && ls -lh wasm/hullyeah.wasm && npm test
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
+      - name: Verify zero hardcoded home paths
+        run: |
+          if grep -rnIE "/[U]sers/" --exclude-dir=target --exclude-dir=.git --exclude="*.wasm" .; then
+            echo "Found hardcoded home path!"
+            exit 1
+          fi

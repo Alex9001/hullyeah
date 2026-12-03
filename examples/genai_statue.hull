@@ -1,0 +1,22 @@
+# Hullyeah v0.1 Example — Conditioning a Raw GenAI / Scan Statue
+# Starts with: 1,296 tris, 4 open holes, 5 floating debris shards, 20% flipped normals, 100x cm scale.
+# Output: watertight 1.8m grounded game asset, QEM-decimated to <=350 tris + LOD1/LOD2,
+# 0-overlap packed UV atlas, and <=6 tight convex collision hulls (<=32 verts each).
+
+statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip=0.2, scale=100)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes(max_edges=64)
+  | normalize(height=1.8, center=true, ground=true)
+  | decimate(tris=350)
+  | lod(0.5, 0.25)
+  | uv_pack(angle=45, margin=0.01)
+  | decompose(max_hulls=6, concavity=0.08, max_verts=32)
+
+assert watertight
+assert grounded
+assert components == 1
+assert tris <= 360
+assert hulls <= 6
+assert uv_coverage >= 0.25

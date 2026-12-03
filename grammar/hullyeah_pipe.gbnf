@@ -1,8 +1,10 @@
 root        ::= (ws stmt nl)+
 stmt        ::= assert-stmt | assign-stmt | pipe-expr
-assert-stmt ::= "assert" ws ("watertight" | "grounded" | ident ws ("<=" | ">=" | "==") ws number)
+assert-expr ::= "watertight" | "grounded" | ident ws ("<=" | ">=" | "==" | "<" | ">") ws number
+assert-stmt ::= "assert" (ws assert-expr | "(" ws assert-expr ws ")")
 assign-stmt ::= ident ws "=" ws pipe-expr
-pipe-expr   ::= call (ws "|" ws call)*
+pipe-expr   ::= stage (ws "|" ws stage)*
+stage       ::= assert-stmt | call
 call        ::= ident "(" ws arg-list? ws ")"
 arg-list    ::= arg (ws "," ws arg)*
 arg         ::= (ident ws "=" ws)? val

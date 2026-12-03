@@ -103,11 +103,11 @@ impl Session {
         for (line_no, raw) in join_pipe_statements(script) {
             let stmt = raw.trim();
             if stmt.is_empty() { continue; }
-            if let Some(rest) = stmt.strip_prefix("assert ") {
-                asserts.push(rest.trim().to_string());
+            if let Some(expr) = parse_assert_clause(stmt) {
+                asserts.push(expr);
                 continue;
             }
-            if let Err(e) = exec_pipe(&mut work, stmt) {
+            if let Err(e) = exec_pipe(&mut work, stmt, &mut asserts) {
                 errors.push(format!("line {line_no}: {e}"));
                 break;
             }
@@ -160,6 +160,10 @@ fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &
         (l.trim(), ">=", r.trim())
     } else if let Some((l, r)) = expr.split_once("==") {
         (l.trim(), "==", r.trim())
+    } else if let Some((l, r)) = expr.split_once('<') {
+        (l.trim(), "<", r.trim())
+    } else if let Some((l, r)) = expr.split_once('>') {
+        (l.trim(), ">", r.trim())
     } else {
         return Err(format!("unsupported assert expression '{expr}'"));
     };
@@ -185,6 +189,8 @@ fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &
         "<=" => val <= rhs + 1e-6,
         ">=" => val + 1e-6 >= rhs,
         "==" => (val - rhs).abs() <= 1e-6,
+        "<" => val < rhs - 1e-9,
+        ">" => val > rhs + 1e-9,
         _ => false,
     };
     if !pass {
@@ -293,7 +299,23 @@ struct Call {
     kw: BTreeMap<String, Val>,
 }
 
-fn exec_pipe(asset: &mut AssetState, stmt: &str) -> Result<(), String> {
+fn parse_assert_clause(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let rest = trimmed.strip_prefix("assert")?;
+    let next = rest.chars().next()?;
+    if next.is_ascii_alphanumeric() || next == '_' {
+        return None;
+    }
+    let rest = rest.trim();
+    let expr = if let Some(inner) = rest.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        inner.trim()
+    } else {
+        rest
+    };
+    if expr.is_empty() { None } else { Some(expr.to_string()) }
+}
+
+fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> Result<(), String> {
     let (lhs_name, rhs) = if let Some((l, r)) = split_assign(stmt) {
         (Some(l.trim().to_string()), r.trim())
     } else {
@@ -302,6 +324,10 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str) -> Result<(), String> {
     let stages = split_top_level(rhs, '|');
     for (idx, st) in stages.iter().enumerate() {
         let trimmed = st.trim();
+        if let Some(expr) = parse_assert_clause(trimmed) {
+            asserts.push(expr);
+            continue;
+        }
         if idx == 0 && !trimmed.contains('(') {
             continue;
         }
@@ -529,9 +555,11 @@ Strict Game-Ready Contracts (auto-rollback on fail under --strict):
 pub fn gbnf_grammar() -> &'static str {
     r#"root        ::= (ws stmt nl)+
 stmt        ::= assert-stmt | assign-stmt | pipe-expr
-assert-stmt ::= "assert" ws ("watertight" | "grounded" | ident ws ("<=" | ">=" | "==") ws number)
+assert-expr ::= "watertight" | "grounded" | ident ws ("<=" | ">=" | "==" | "<" | ">") ws number
+assert-stmt ::= "assert" (ws assert-expr | "(" ws assert-expr ws ")")
 assign-stmt ::= ident ws "=" ws pipe-expr
-pipe-expr   ::= call (ws "|" ws call)*
+pipe-expr   ::= stage (ws "|" ws stage)*
+stage       ::= assert-stmt | call
 call        ::= ident "(" ws arg-list? ws ")"
 arg-list    ::= arg (ws "," ws arg)*
 arg         ::= (ident ws "=" ws)? val
@@ -579,5 +607,30 @@ assert uv_coverage >= 0.20
         let out_bad = s.eval(bad, true);
         assert!(!out_bad.ok, "must rollback on impossible tris budget");
         assert_eq!(s.asset.mesh.tris.len(), saved_tris);
+    }
+
+    #[test]
+    fn dsl_piped_and_parenthesized_asserts() {
+        let mut s = Session::new();
+        let script = r#"
+statue = scan_fixture("statue", subdiv=5, noise=0.004, holes=2, floaters=2, flip=0.1, scale=10)
+  | weld(eps=1e-4)
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes(max_edges=64)
+  | normalize(height=1.8, center=true, ground=true)
+  | decimate(tris=300)
+  | uv_pack(angle=45, margin=0.01)
+  | assert(watertight)
+  | assert(grounded)
+  | assert(components == 1)
+  | assert(tris <= 300)
+  | assert(uv_coverage >= 0.20)
+"#;
+        let out = s.eval(script, true);
+        assert!(out.ok, "piped assert(...) should succeed, got:\n{}", out.summary);
+
+        let out_bad = s.eval("assert(tris < 10)\n", true);
+        assert!(!out_bad.ok, "parenthesized strict assert must enforce contract");
     }
 }

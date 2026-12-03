@@ -1,7 +1,43 @@
-//! Pure-Rust binary AABB BVH over triangle meshes for closest-point projection & raycasting.
+//! Pure-Rust binned-SAH binary AABB BVH over triangle meshes for closest-point projection & raycasting.
 
 use crate::math::{Aabb, Vec3};
 use crate::mesh::Mesh;
+
+struct SmallStack {
+    buf: [usize; 128],
+    len: usize,
+    overflow: Vec<usize>,
+}
+
+impl SmallStack {
+    #[inline]
+    fn new(root: usize) -> Self {
+        let mut s = Self { buf: [0; 128], len: 1, overflow: Vec::new() };
+        s.buf[0] = root;
+        s
+    }
+    #[inline]
+    fn push(&mut self, v: usize) {
+        if self.len < 128 {
+            self.buf[self.len] = v;
+            self.len += 1;
+        } else {
+            self.overflow.push(v);
+        }
+    }
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(v) = self.overflow.pop() {
+            return Some(v);
+        }
+        if self.len > 0 {
+            self.len -= 1;
+            Some(self.buf[self.len])
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BvhTri {
@@ -78,6 +114,11 @@ impl TriBvh {
 
     /// Exact closest point on the mesh: returns `(point, smooth_normal, tri_idx, dist_sq)`.
     pub fn closest_point(&self, p: Vec3) -> Option<(Vec3, Vec3, usize, f64)> {
+        self.closest_point_bary(p).map(|(pt, n, ti, _, d2)| (pt, n, ti, d2))
+    }
+
+    /// Exact closest point with barycentric weights `[w0, w1, w2]` on `tri_idx`.
+    pub fn closest_point_bary(&self, p: Vec3) -> Option<(Vec3, Vec3, usize, [f64; 3], f64)> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -85,14 +126,10 @@ impl TriBvh {
         let mut best_pt = p;
         let mut best_n = Vec3::new(0.0, 0.0, 1.0);
         let mut best_ti = 0usize;
+        let mut best_bary = [1.0, 0.0, 0.0];
 
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp];
+        let mut stack = SmallStack::new(0);
+        while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
             if aabb_dist_sq(&node.aabb, p) >= best_d2 {
                 continue;
@@ -107,23 +144,24 @@ impl TriBvh {
                         let n = t.n0 * u + t.n1 * v + t.n2 * w;
                         best_n = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
                         best_ti = t.tri_idx;
+                        best_bary = [u, v, w];
                     }
                 }
             } else {
                 let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
                 let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
                 if d_l < d_r {
-                    if d_r < best_d2 && sp < 64 { stack[sp] = node.right; sp += 1; }
-                    if d_l < best_d2 && sp < 64 { stack[sp] = node.left; sp += 1; }
+                    if d_r < best_d2 { stack.push(node.right); }
+                    if d_l < best_d2 { stack.push(node.left); }
                 } else {
-                    if d_l < best_d2 && sp < 64 { stack[sp] = node.left; sp += 1; }
-                    if d_r < best_d2 && sp < 64 { stack[sp] = node.right; sp += 1; }
+                    if d_l < best_d2 { stack.push(node.left); }
+                    if d_r < best_d2 { stack.push(node.right); }
                 }
             }
         }
 
         if best_d2.is_finite() {
-            Some((best_pt, best_n, best_ti, best_d2))
+            Some((best_pt, best_n, best_ti, best_bary, best_d2))
         } else {
             None
         }
@@ -131,6 +169,12 @@ impl TriBvh {
 
     /// Closest ray-triangle intersection in `[t_min, t_max]`. Returns `(t, smooth_normal, tri_idx)`.
     pub fn ray_hit(&self, orig: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Option<(f64, Vec3, usize)> {
+        self.ray_hit_bary(orig, dir, t_min, t_max).map(|(t, n, ti, _)| (t, n, ti))
+    }
+
+    /// Closest ray-triangle intersection with barycentric weights `[w0, w1, w2]` on `tri_idx`.
+    /// Traverses near child before far child for faster early pruning.
+    pub fn ray_hit_bary(&self, orig: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Option<(f64, Vec3, usize, [f64; 3])> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -140,16 +184,16 @@ impl TriBvh {
             if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
         );
         let mut best_t = t_max;
-        let mut best_hit: Option<(f64, Vec3, usize)> = None;
+        let mut best_hit: Option<(f64, Vec3, usize, [f64; 3])> = None;
 
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
+        if ray_aabb_t(&self.nodes[0].aabb, orig, inv_dir, t_min, best_t).is_none() {
+            return None;
+        }
 
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
-            if !ray_aabb(&node.aabb, orig, inv_dir, t_min, best_t) {
+        let mut stack = SmallStack::new(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            if ray_aabb_t(&node.aabb, orig, inv_dir, t_min, best_t).is_none() {
                 continue;
             }
             if node.count > 0 {
@@ -159,14 +203,25 @@ impl TriBvh {
                         let w = 1.0 - u - v;
                         let n = t.n0 * w + t.n1 * u + t.n2 * v;
                         let nh = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
-                        best_hit = Some((ht, nh, t.tri_idx));
+                        best_hit = Some((ht, nh, t.tri_idx, [w, u, v]));
                     }
                 }
             } else {
-                if sp + 2 <= 64 {
-                    stack[sp] = node.left;
-                    stack[sp + 1] = node.right;
-                    sp += 2;
+                let tl = ray_aabb_t(&self.nodes[node.left].aabb, orig, inv_dir, t_min, best_t);
+                let tr = ray_aabb_t(&self.nodes[node.right].aabb, orig, inv_dir, t_min, best_t);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            stack.push(node.right);
+                            stack.push(node.left);
+                        } else {
+                            stack.push(node.left);
+                            stack.push(node.right);
+                        }
+                    }
+                    (Some(_), None) => stack.push(node.left),
+                    (None, Some(_)) => stack.push(node.right),
+                    (None, None) => {}
                 }
             }
         }
@@ -183,30 +238,48 @@ impl TriBvh {
             if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12 },
             if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
         );
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp]];
-            if !ray_aabb(&node.aabb, orig, inv_dir, t_min, t_max) {
-                continue;
-            }
+        if ray_aabb_t(&self.nodes[0].aabb, orig, inv_dir, t_min, t_max).is_none() {
+            return false;
+        }
+        let mut stack = SmallStack::new(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
             if node.count > 0 {
                 for t in &self.tris[node.start..node.start + node.count] {
                     if ray_tri(orig, dir, t.v0, t.v1, t.v2, t_min, t_max).is_some() {
                         return true;
                     }
                 }
-            } else if sp + 2 <= 64 {
-                stack[sp] = node.left;
-                stack[sp + 1] = node.right;
-                sp += 2;
+            } else {
+                let tl = ray_aabb_t(&self.nodes[node.left].aabb, orig, inv_dir, t_min, t_max);
+                let tr = ray_aabb_t(&self.nodes[node.right].aabb, orig, inv_dir, t_min, t_max);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            stack.push(node.right);
+                            stack.push(node.left);
+                        } else {
+                            stack.push(node.left);
+                            stack.push(node.right);
+                        }
+                    }
+                    (Some(_), None) => stack.push(node.left),
+                    (None, Some(_)) => stack.push(node.right),
+                    (None, None) => {}
+                }
             }
         }
         false
     }
+}
+
+#[inline]
+fn aabb_half_area(bb: &Aabb) -> f64 {
+    if !bb.is_valid() {
+        return 0.0;
+    }
+    let s = bb.size();
+    s.x * s.y + s.y * s.z + s.z * s.x
 }
 
 fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> usize {
@@ -224,20 +297,95 @@ fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: 
         return idx;
     }
 
+    // 8-bin Surface Area Heuristic (SAH) across all 3 axes
+    const BINS: usize = 8;
     let csize = cbb.size();
-    let axis = if csize.x >= csize.y && csize.x >= csize.z {
-        0
-    } else if csize.y >= csize.z {
-        1
-    } else {
-        2
-    };
-    let mid = start + count / 2;
-    tris[start..end].select_nth_unstable_by(count / 2, |a, b| {
-        let ka = match axis { 0 => a.centroid.x, 1 => a.centroid.y, _ => a.centroid.z };
-        let kb = match axis { 0 => b.centroid.x, 1 => b.centroid.y, _ => b.centroid.z };
-        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut best_cost = f64::INFINITY;
+    let mut best_axis = 0usize;
+    let mut best_split_pos = 0.0_f64;
+
+    for axis in 0..3 {
+        let span = csize.get(axis);
+        if span < 1e-9 {
+            continue;
+        }
+        let lo = cbb.min.get(axis);
+        let scale = BINS as f64 / span;
+        let mut bin_bb = [Aabb::empty(); BINS];
+        let mut bin_cnt = [0usize; BINS];
+
+        for t in &tris[start..end] {
+            let b = (((t.centroid.get(axis) - lo) * scale) as usize).min(BINS - 1);
+            bin_cnt[b] += 1;
+            bin_bb[b].expand(t.aabb.min);
+            bin_bb[b].expand(t.aabb.max);
+        }
+
+        let mut left_area = [0.0_f64; BINS - 1];
+        let mut left_cnt = [0usize; BINS - 1];
+        let mut cur_bb = Aabb::empty();
+        let mut cur_c = 0usize;
+        for i in 0..(BINS - 1) {
+            if bin_cnt[i] > 0 {
+                cur_bb.expand(bin_bb[i].min);
+                cur_bb.expand(bin_bb[i].max);
+                cur_c += bin_cnt[i];
+            }
+            left_area[i] = aabb_half_area(&cur_bb);
+            left_cnt[i] = cur_c;
+        }
+
+        let mut cur_r_bb = Aabb::empty();
+        let mut cur_rc = 0usize;
+        for i in (1..BINS).rev() {
+            if bin_cnt[i] > 0 {
+                cur_r_bb.expand(bin_bb[i].min);
+                cur_r_bb.expand(bin_bb[i].max);
+                cur_rc += bin_cnt[i];
+            }
+            let lc = left_cnt[i - 1];
+            if lc > 0 && cur_rc > 0 {
+                let cost = lc as f64 * left_area[i - 1] + cur_rc as f64 * aabb_half_area(&cur_r_bb);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split_pos = lo + (i as f64) * (span / BINS as f64);
+                }
+            }
+        }
+    }
+
+    // Partition in-place around best SAH split; fallback to median if degenerate
+    let mut mid = start;
+    if best_cost.is_finite() {
+        let mut i = start;
+        let mut j = end;
+        while i < j {
+            if tris[i].centroid.get(best_axis) < best_split_pos {
+                i += 1;
+            } else {
+                j -= 1;
+                tris.swap(i, j);
+            }
+        }
+        mid = i;
+    }
+    if mid == start || mid == end {
+        let axis = if csize.x >= csize.y && csize.x >= csize.z {
+            0
+        } else if csize.y >= csize.z {
+            1
+        } else {
+            2
+        };
+        mid = start + count / 2;
+        tris[start..end].select_nth_unstable_by(count / 2, |a, b| {
+            a.centroid
+                .get(axis)
+                .partial_cmp(&b.centroid.get(axis))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
 
     nodes.push(BvhNode { aabb: bb, left: 0, right: 0, start: 0, count: 0 });
     let left = build_node(tris, nodes, start, mid);
@@ -256,7 +404,7 @@ fn aabb_dist_sq(bb: &Aabb, p: Vec3) -> f64 {
 }
 
 #[inline]
-fn ray_aabb(bb: &Aabb, orig: Vec3, inv: Vec3, mut tmin: f64, mut tmax: f64) -> bool {
+fn ray_aabb_t(bb: &Aabb, orig: Vec3, inv: Vec3, mut tmin: f64, mut tmax: f64) -> Option<f64> {
     let tx1 = (bb.min.x - orig.x) * inv.x;
     let tx2 = (bb.max.x - orig.x) * inv.x;
     tmin = tmin.max(tx1.min(tx2));
@@ -269,7 +417,7 @@ fn ray_aabb(bb: &Aabb, orig: Vec3, inv: Vec3, mut tmin: f64, mut tmax: f64) -> b
     let tz2 = (bb.max.z - orig.z) * inv.z;
     tmin = tmin.max(tz1.min(tz2));
     tmax = tmax.min(tz1.max(tz2));
-    tmax >= tmin
+    if tmax >= tmin { Some(tmin) } else { None }
 }
 
 #[inline]

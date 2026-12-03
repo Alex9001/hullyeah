@@ -261,3 +261,190 @@ impl SymMat4 {
         }
     }
 }
+
+/// Column-major 4x4 affine/homogeneous transform matrix (matches glTF 2.0 `node.matrix` layout).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mat4 {
+    pub m: [f64; 16],
+}
+
+impl Mat4 {
+    pub const IDENTITY: Self = Self {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    };
+
+    /// Compose glTF `T * R * S` where `rot` is `[x, y, z, w]` unit quaternion.
+    pub fn from_trs(t: [f64; 3], rot: [f64; 4], s: [f64; 3]) -> Self {
+        let len = (rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3]).sqrt();
+        let (x, y, z, w) = if len > 1e-12 {
+            (rot[0] / len, rot[1] / len, rot[2] / len, rot[3] / len)
+        } else {
+            (0.0, 0.0, 0.0, 1.0)
+        };
+        let x2 = x + x;
+        let y2 = y + y;
+        let z2 = z + z;
+        let xx = x * x2;
+        let xy = x * y2;
+        let xz = x * z2;
+        let yy = y * y2;
+        let yz = y * z2;
+        let zz = z * z2;
+        let wx = w * x2;
+        let wy = w * y2;
+        let wz = w * z2;
+
+        Self {
+            m: [
+                (1.0 - (yy + zz)) * s[0],
+                (xy + wz) * s[0],
+                (xz - wy) * s[0],
+                0.0,
+                (xy - wz) * s[1],
+                (1.0 - (xx + zz)) * s[1],
+                (yz + wx) * s[1],
+                0.0,
+                (xz + wy) * s[2],
+                (yz - wx) * s[2],
+                (1.0 - (xx + yy)) * s[2],
+                0.0,
+                t[0],
+                t[1],
+                t[2],
+                1.0,
+            ],
+        }
+    }
+
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let mut out = [0.0; 16];
+        for c in 0..4 {
+            for r in 0..4 {
+                let mut sum = 0.0;
+                for k in 0..4 {
+                    sum += self.m[k * 4 + r] * rhs.m[c * 4 + k];
+                }
+                out[c * 4 + r] = sum;
+            }
+        }
+        Self { m: out }
+    }
+
+    #[inline]
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        let m = &self.m;
+        Vec3::new(
+            m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+            m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+            m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+        )
+    }
+
+    /// Determinant of the upper-left 3x3 linear block (negative => mirrored transform).
+    pub fn det3(&self) -> f64 {
+        let m = &self.m;
+        m[0] * (m[5] * m[10] - m[9] * m[6])
+            - m[4] * (m[1] * m[10] - m[9] * m[2])
+            + m[8] * (m[1] * m[6] - m[5] * m[2])
+    }
+}
+
+/// Compute 3 orthonormal principal axes (eigenvectors of a 3x3 symmetric covariance matrix)
+/// via cyclic Jacobi rotations. Returns axes sorted from largest to smallest eigenvalue.
+pub fn pca_axes(points: &[Vec3]) -> [Vec3; 3] {
+    let default = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ];
+    if points.len() < 3 {
+        return default;
+    }
+    let mut mean = Vec3::ZERO;
+    for &p in points {
+        mean = mean + p;
+    }
+    mean = mean / (points.len() as f64);
+
+    let mut a = [[0.0_f64; 3]; 3];
+    for &p in points {
+        let d = p - mean;
+        a[0][0] += d.x * d.x;
+        a[0][1] += d.x * d.y;
+        a[0][2] += d.x * d.z;
+        a[1][1] += d.y * d.y;
+        a[1][2] += d.y * d.z;
+        a[2][2] += d.z * d.z;
+    }
+    a[1][0] = a[0][1];
+    a[2][0] = a[0][2];
+    a[2][1] = a[1][2];
+
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..18 {
+        // Pick largest off-diagonal element
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let (mut p, mut q, mut max_off) = (0, 1, 0.0);
+        for &(i, j) in &pairs {
+            let val = a[i][j].abs();
+            if val > max_off {
+                max_off = val;
+                p = i;
+                q = j;
+            }
+        }
+        if max_off < 1e-12 {
+            break;
+        }
+        let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+        }
+        for r in 0..3 {
+            let vrp = v[r][p];
+            let vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| {
+        a[j][j]
+            .partial_cmp(&a[i][i])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut axes = [Vec3::ZERO; 3];
+    for (k, &col) in order.iter().enumerate() {
+        let ax = Vec3::new(v[0][col], v[1][col], v[2][col]).norm();
+        axes[k] = if ax.len_sq() > 1e-12 { ax } else { default[k] };
+    }
+    axes
+}

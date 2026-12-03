@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use hullyeah_core::io::{
-    export_ao_png, export_glb, export_godot_tscn, export_normal_png, export_obj,
-    export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
+    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_normal_png,
+    export_obj, export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
 };
 use hullyeah_lang::{gbnf_grammar, spec_text, Session};
 
@@ -93,6 +93,25 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
         s.set_ok_str(txt)
     })
 }
+#[no_mangle] pub extern "C" fn hullyeah_session_tx(
+    id: u32,
+    action_ptr: *const u8, action_len: usize,
+    tag_ptr: *const u8, tag_len: usize,
+) -> u32 {
+    let action = match unsafe { read_utf8(action_ptr, action_len) } { Ok(v) => v, Err(e) => return STATE.with(|s| s.borrow_mut().set_err(e)) };
+    let tag = match unsafe { read_utf8(tag_ptr, tag_len) } { Ok(v) => if v.is_empty() { "default".to_string() } else { v }, Err(e) => return STATE.with(|s| s.borrow_mut().set_err(e)) };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(sess) = s.sessions.get_mut(&id) else { return s.set_err(format!("invalid session {id}")); };
+        match action.as_str() {
+            "checkpoint" => { sess.checkpoint(&tag); s.set_ok_str(format!("checkpoint '{tag}' saved")) }
+            "rollback" => match sess.rollback(&tag) { Ok(()) => s.set_ok_str(format!("rolled back to '{tag}'")), Err(e) => s.set_err(e) },
+            "undo" => match sess.undo() { Ok(()) => s.set_ok_str("undid last op"), Err(e) => s.set_err(e) },
+            "reset" => { sess.reset(); s.set_ok_str("asset reset") }
+            _ => s.set_err(format!("unknown tx action '{action}'")),
+        }
+    })
+}
 #[no_mangle] pub extern "C" fn hullyeah_session_export(id: u32, ext_ptr: *const u8, ext_len: usize, include_hulls: u32) -> u32 {
     let ext = match unsafe { read_utf8(ext_ptr, ext_len) } { Ok(v) => v.trim_start_matches('.').to_ascii_lowercase(), Err(e) => return STATE.with(|s| s.borrow_mut().set_err(e)) };
     STATE.with(|st| {
@@ -109,6 +128,7 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
             "png" => Ok(export_studio_png(&sess.asset, 760, 560)),
             "normal_png" | "normal" => export_normal_png(&sess.asset),
             "ao_png" | "ao" => export_ao_png(&sess.asset),
+            "albedo_png" | "albedo" => export_albedo_png(&sess.asset),
             other => Err(format!("unsupported format '{other}'")),
         };
         match res { Ok(b) => s.set_ok_bytes(b), Err(e) => s.set_err(e) }

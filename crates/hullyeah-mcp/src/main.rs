@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use hullyeah_core::io::{
-    export_ao_png, export_glb, export_godot_tscn, export_normal_png, export_obj,
-    export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
+    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_normal_png,
+    export_obj, export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
 };
 use hullyeah_lang::Session;
 
-/// Compact 4-tool MCP schema strictly < 600 o200k tokens total.
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run transactional Hullyeah-Pipe v0.2 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Pipe ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, collision hulls) without mutating state.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export conditioned asset to .glb (embedded baked PBR + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal_png/ao_png.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","normal","ao"]}},"required":["path"]}}]}"#;
+/// Compact 4-tool MCP schema strictly < 650 o200k tokens total (100% parity with `bin/hullyeah-mcp.mjs`).
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run transactional Hullyeah-Pipe v0.3 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts while reporting candidate diagnostics. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Ops: | weld(eps=); | repair_non_manifold(); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | rotate(x=,y=,z=); | reorient(up=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional local .glb/.obj/.stl file to load before running code."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, LODs, collision hulls) without mutating state.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) copy-on-write state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export conditioned asset to .glb (embedded baked PBR + LODs + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao/albedo PNG.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","normal","ao","albedo"]}},"required":["path"]}}]}"#;
 
 fn main() {
     let stdin = io::stdin();
@@ -26,7 +27,7 @@ fn main() {
 
         let resp = match method {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.2.0"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.3.0"}}}}}}"#
             ),
             "tools/list" => format!(r#"{{"jsonrpc":"2.0","id":{id_str},"result":{TOOLS_LIST_JSON}}}"#),
             "tools/call" => {
@@ -49,6 +50,17 @@ fn main() {
 fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (String, bool) {
     match name {
         "eval" => {
+            if let Some(lp) = args.and_then(|a| a.get("load_path")).and_then(|v| v.as_str()) {
+                let bytes = match fs::read(lp) {
+                    Ok(b) => b,
+                    Err(e) => return (format!("failed to read '{lp}': {e}"), true),
+                };
+                let ext = lp.rsplit('.').next().unwrap_or("");
+                let mname = lp.rsplit('/').next().unwrap_or("asset").split('.').next().unwrap_or("asset");
+                if let Err(e) = session.load_bytes(mname, ext, &bytes) {
+                    return (format!("load_path failed: {e}"), true);
+                }
+            }
             let code = args.and_then(|a| a.get("code")).and_then(|v| v.as_str()).unwrap_or("");
             let strict = args.and_then(|a| a.get("strict")).and_then(|v| v.as_bool()).unwrap_or(true);
             let out = session.eval(code, strict);
@@ -101,8 +113,10 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
                 let bytes_res = match map_kind {
                     "normal" => export_normal_png(&session.asset),
                     "ao" => export_ao_png(&session.asset),
+                    "albedo" => export_albedo_png(&session.asset),
                     _ if lower.ends_with("_normal.png") || lower.ends_with("normal.png") => export_normal_png(&session.asset),
                     _ if lower.ends_with("_ao.png") || lower.ends_with("ao.png") => export_ao_png(&session.asset),
+                    _ if lower.ends_with("_albedo.png") || lower.ends_with("albedo.png") => export_albedo_png(&session.asset),
                     _ => Ok(export_studio_png(&session.asset, 760, 560)),
                 };
                 bytes_res.and_then(|b| {
@@ -130,9 +144,10 @@ impl JsonVal {
     fn as_str(&self) -> Option<&str> { match self { JsonVal::Str(s) => Some(s), _ => None } }
     fn as_bool(&self) -> Option<bool> { match self { JsonVal::Bool(b) => Some(*b), _ => None } }
 }
-fn parse_json(s: &str) -> Result<JsonVal, String> { let mut i = 0; parse_val(s.as_bytes(), &mut i) }
+fn parse_json(s: &str) -> Result<JsonVal, String> { let mut i = 0; parse_val(s.as_bytes(), &mut i, 0) }
 fn skip_ws(b: &[u8], i: &mut usize) { while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1; } }
-fn parse_val(b: &[u8], i: &mut usize) -> Result<JsonVal, String> {
+fn parse_val(b: &[u8], i: &mut usize, depth: usize) -> Result<JsonVal, String> {
+    if depth > 64 { return Err("depth".into()); }
     skip_ws(b, i);
     if *i >= b.len() { return Err("eof".into()); }
     match b[*i] {
@@ -140,11 +155,12 @@ fn parse_val(b: &[u8], i: &mut usize) -> Result<JsonVal, String> {
             *i += 1; let mut m = BTreeMap::new();
             loop {
                 skip_ws(b, i);
-                if *i < b.len() && b[*i] == b'}' { *i += 1; return Ok(JsonVal::Obj(m)); }
+                if *i >= b.len() { return Err("eof".into()); }
+                if b[*i] == b'}' { *i += 1; return Ok(JsonVal::Obj(m)); }
                 let k = parse_str(b, i)?;
                 skip_ws(b, i);
-                if *i < b.len() && b[*i] == b':' { *i += 1; }
-                let v = parse_val(b, i)?;
+                if *i < b.len() && b[*i] == b':' { *i += 1; } else { return Err("colon".into()); }
+                let v = parse_val(b, i, depth + 1)?;
                 m.insert(k, v);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; }
@@ -154,19 +170,21 @@ fn parse_val(b: &[u8], i: &mut usize) -> Result<JsonVal, String> {
             *i += 1; let mut a = Vec::new();
             loop {
                 skip_ws(b, i);
-                if *i < b.len() && b[*i] == b']' { *i += 1; return Ok(JsonVal::Arr(a)); }
-                a.push(parse_val(b, i)?);
+                if *i >= b.len() { return Err("eof".into()); }
+                if b[*i] == b']' { *i += 1; return Ok(JsonVal::Arr(a)); }
+                a.push(parse_val(b, i, depth + 1)?);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' { *i += 1; }
             }
         }
         b'"' => Ok(JsonVal::Str(parse_str(b, i)?)),
-        b't' => { *i += 4; Ok(JsonVal::Bool(true)) }
-        b'f' => { *i += 5; Ok(JsonVal::Bool(false)) }
-        b'n' => { *i += 4; Ok(JsonVal::Null) }
+        b't' if b[*i..].starts_with(b"true") => { *i += 4; Ok(JsonVal::Bool(true)) }
+        b'f' if b[*i..].starts_with(b"false") => { *i += 5; Ok(JsonVal::Bool(false)) }
+        b'n' if b[*i..].starts_with(b"null") => { *i += 4; Ok(JsonVal::Null) }
         _ => {
             let st = *i;
             while *i < b.len() && matches!(b[*i], b'-'|b'+'|b'0'..=b'9'|b'.'|b'e'|b'E') { *i += 1; }
+            if *i == st { return Err("tok".into()); }
             let n = std::str::from_utf8(&b[st..*i]).unwrap_or("0").parse().map_err(|_| "num")?;
             Ok(JsonVal::Num(n))
         }
@@ -180,7 +198,27 @@ fn parse_str(b: &[u8], i: &mut usize) -> Result<String, String> {
         if c == b'"' { return Ok(out); }
         if c == b'\\' && *i < b.len() {
             let e = b[*i]; *i += 1;
-            out.push(match e { b'n' => '\n', b'r' => '\r', b't' => '\t', b'"' => '"', b'\\' => '\\', _ => e as char });
+            match e {
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0C'),
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'u' if *i + 4 <= b.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&b[*i..*i + 4]) {
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    *i += 4;
+                }
+                _ => out.push(e as char),
+            }
         } else { out.push(c as char); }
     }
     Err("unterm".into())
@@ -189,7 +227,15 @@ fn json_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
-        match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), _ => o.push(c) }
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => { let _ = write!(o, "\\u{:04x}", c as u32); }
+            _ => o.push(c),
+        }
     }
     o.push('"'); o
 }
@@ -201,5 +247,40 @@ fn json_encode(v: &JsonVal) -> String {
         JsonVal::Str(s) => json_escape(s),
         JsonVal::Arr(a) => format!("[{}]", a.iter().map(json_encode).collect::<Vec<_>>().join(",")),
         JsonVal::Obj(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}:{}", json_escape(k), json_encode(v))).collect::<Vec<_>>().join(",")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_json_parser_and_tx_roundtrip() {
+        let parsed = parse_json(r#"{"code":"x = \"a\/b\"\u0021\n","strict":true}"#).unwrap();
+        assert_eq!(parsed.get("code").and_then(|v| v.as_str()), Some("x = \"a/b\"!\n"));
+
+        let mut sess = Session::new();
+        let eval_args = parse_json(
+            r#"{"code":"a = scan_fixture(\"rock\", subdiv=4) | weld() | fix_normals() | normalize(height=1.0)\nassert watertight","strict":true}"#
+        ).unwrap();
+        let (txt, err) = handle_tool(&mut sess, "eval", Some(&eval_args));
+        assert!(!err, "eval failed: {txt}");
+        assert!(txt.contains("WT=ok"));
+
+        let ck = parse_json(r#"{"action":"checkpoint","tag":"v1"}"#).unwrap();
+        assert!(!handle_tool(&mut sess, "tx", Some(&ck)).1);
+
+        let dec = parse_json(r#"{"code":"| decimate(tris=60)","strict":true}"#).unwrap();
+        assert!(!handle_tool(&mut sess, "eval", Some(&dec)).1);
+        assert!(sess.asset.mesh.tris.len() <= 64);
+
+        let rb = parse_json(r#"{"action":"rollback","tag":"v1"}"#).unwrap();
+        assert!(!handle_tool(&mut sess, "tx", Some(&rb)).1);
+        assert!(sess.asset.mesh.tris.len() > 100);
+
+        // Undo restores the decimated state, reset clears
+        let undo = parse_json(r#"{"action":"undo"}"#).unwrap();
+        assert!(!handle_tool(&mut sess, "tx", Some(&undo)).1);
+        assert!(sess.asset.mesh.tris.len() <= 64);
     }
 }

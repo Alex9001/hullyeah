@@ -26,9 +26,13 @@ pub fn remesh_isotropic(mesh: &mut Mesh, target_tris: usize, iters: usize) {
         tangential_smooth_and_project(mesh, &ref_bvh, 0.35);
     }
 
-    compact_mesh(mesh);
     mesh.uvs.clear();
+    mesh.colors.clear();
+    crate::repair::compact_unused_verts(mesh);
 }
+
+/// Cos(35°) threshold for sharp crease feature preservation during remeshing.
+const CREASE_COS: f64 = 0.819152;
 
 #[inline]
 fn edge_key(a: usize, b: usize) -> (usize, usize) {
@@ -292,6 +296,10 @@ fn flip_for_valence(mesh: &mut Mesh) {
         // Check geometric normal quality of flipped triangles: [a0, c1, c0] and [b0, c0, c1]
         let old_n0 = (mesh.verts[b0] - mesh.verts[a0]).cross(mesh.verts[c0] - mesh.verts[a0]);
         let old_n1 = (mesh.verts[a0] - mesh.verts[b0]).cross(mesh.verts[c1] - mesh.verts[b0]);
+        // Protect sharp crease edges (dihedral angle > 35°) from edge flips
+        if old_n0.norm().dot(old_n1.norm()) < CREASE_COS {
+            continue;
+        }
         let new_n0 = (mesh.verts[c1] - mesh.verts[a0]).cross(mesh.verts[c0] - mesh.verts[a0]);
         let new_n1 = (mesh.verts[c0] - mesh.verts[b0]).cross(mesh.verts[c1] - mesh.verts[b0]);
         let min_area2 = 1e-16;
@@ -318,23 +326,63 @@ fn tangential_smooth_and_project(mesh: &mut Mesh, ref_bvh: &TriBvh, lambda: f64)
     let n_v = mesh.verts.len();
     let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_v];
     let mut v_norms = vec![Vec3::ZERO; n_v];
+    let mut edge_faces: HashMap<(usize, usize), Vec<Vec3>> = HashMap::with_capacity(mesh.tris.len() * 2);
 
     for &t in &mesh.tris {
         let n = (mesh.verts[t[1]] - mesh.verts[t[0]]).cross(mesh.verts[t[2]] - mesh.verts[t[0]]);
+        let n_unit = n.norm();
         v_norms[t[0]] = v_norms[t[0]] + n;
         v_norms[t[1]] = v_norms[t[1]] + n;
         v_norms[t[2]] = v_norms[t[2]] + n;
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             nbrs[a].push(b);
             nbrs[b].push(a);
+            edge_faces.entry(edge_key(a, b)).or_default().push(n_unit);
+        }
+    }
+
+    // Identify boundary vertices (pinned) and crease vertices (1D-smoothed along crease or pinned at corners)
+    let mut is_boundary = vec![false; n_v];
+    let mut crease_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_v];
+    for (&(a, b), ns) in &edge_faces {
+        if ns.len() == 1 {
+            is_boundary[a] = true;
+            is_boundary[b] = true;
+        } else if ns.len() == 2 && ns[0].dot(ns[1]) < CREASE_COS {
+            crease_nbrs[a].push(b);
+            crease_nbrs[b].push(a);
         }
     }
 
     let mut next_verts = mesh.verts.clone();
     for vi in 0..n_v {
-        if nbrs[vi].is_empty() {
+        if nbrs[vi].is_empty() || is_boundary[vi] {
             continue;
         }
+        let c_cnt = crease_nbrs[vi].len();
+        if c_cnt >= 3 || c_cnt == 1 {
+            // Corner or crease endpoint: keep sharp corner pinned
+            continue;
+        }
+        if c_cnt == 2 {
+            // Smooth strictly along the 1D crease line between the 2 crease neighbors
+            let p0 = mesh.verts[crease_nbrs[vi][0]];
+            let p1 = mesh.verts[crease_nbrs[vi][1]];
+            let mid = (p0 + p1) * 0.5;
+            let tangent = (p1 - p0).norm();
+            if tangent.len_sq() > 1e-12 {
+                let disp = mid - mesh.verts[vi];
+                let slide = tangent * disp.dot(tangent);
+                let cand = mesh.verts[vi] + slide * (lambda * 0.5);
+                if let Some((proj, _, _, _)) = ref_bvh.closest_point(cand) {
+                    next_verts[vi] = proj;
+                } else {
+                    next_verts[vi] = cand;
+                }
+            }
+            continue;
+        }
+
         nbrs[vi].sort_unstable();
         nbrs[vi].dedup();
         let mut avg = Vec3::ZERO;
@@ -353,19 +401,4 @@ fn tangential_smooth_and_project(mesh: &mut Mesh, ref_bvh: &TriBvh, lambda: f64)
         }
     }
     mesh.verts = next_verts;
-}
-
-fn compact_mesh(mesh: &mut Mesh) {
-    let mut remap = vec![usize::MAX; mesh.verts.len()];
-    let mut new_verts = Vec::with_capacity(mesh.verts.len());
-    for t in &mut mesh.tris {
-        for x in t.iter_mut() {
-            if remap[*x] == usize::MAX {
-                remap[*x] = new_verts.len();
-                new_verts.push(mesh.verts[*x]);
-            }
-            *x = remap[*x];
-        }
-    }
-    mesh.verts = new_verts;
 }

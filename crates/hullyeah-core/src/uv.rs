@@ -1,12 +1,17 @@
 use std::collections::{HashMap, VecDeque};
 use crate::math::{Vec2, Vec3};
 use crate::mesh::{Mesh, UvReport};
+use crate::uv_policy::{
+    extract_edge_seam_features, extract_mesh_uv_features, score_edge_seam, score_uv_configs,
+    PackRule, UvConfig, UV_CONFIGS,
+};
 
 struct Chart {
     tris: Vec<usize>,
     local_uvs: Vec<[Vec2; 3]>,
     w: f64,
     h: f64,
+    uv_area: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -24,8 +29,11 @@ struct Placement {
     rotated: bool,
 }
 
-/// Angle-based chart segmentation with small-island absorption, exact minimum-area OBB alignment,
-/// and MaxRects Best-Short-Side-Fit (BSSF) packing with 90° rotation into `[0, 1]^2`.
+/// Adaptive UV unwrap & pack driven by compiled-in `int8` micro-MLP policies:
+/// 1) Per-mesh `int8` controller scores 12 `(angle, OBB hollow-chart split, absorb, MaxRects rule)`
+///    strategies in microseconds and runs only the Top-2 predicted winners.
+/// 2) Per-edge `int8` seam scorer guides chart boundaries along true geometric features.
+/// 3) Fold-safe ARAP unfolding + recursive OBB hollow/L-shape chart splitting + MaxRects packing.
 pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> UvReport {
     let n = mesh.tris.len();
     if n == 0 {
@@ -33,26 +41,120 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
         return UvReport { charts: 0, coverage: 0.0, overlapping_charts: 0, texel_cv: 0.0 };
     }
 
-    let cos_thresh = max_angle_deg.clamp(5.0, 89.0).to_radians().cos();
-    let margin = margin.clamp(0.0, 0.05);
-
     let normals: Vec<Vec3> = mesh.tris.iter().map(|&t| mesh.tri_normal(t)).collect();
     let areas: Vec<f64> = mesh.tris.iter().map(|&t| mesh.tri_area(t).max(1e-9)).collect();
-    let total_area: f64 = areas.iter().sum();
+    let edge_tris = build_edge_tris(mesh);
 
-    // Build triangle adjacency over shared undirected edges
-    let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(n * 2);
+    let m_feat = extract_mesh_uv_features(mesh, &normals, &areas, &edge_tris, max_angle_deg, margin);
+    let scores = score_uv_configs(&m_feat);
+    let mut order: Vec<usize> = (0..UV_CONFIGS.len()).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Evaluate only the Top-2 policy-ranked configs (6x faster than exhaustive 12-config sweep!)
+    let mut best_obj = f64::NEG_INFINITY;
+    let mut best_uvs: Vec<[Vec2; 3]> = Vec::new();
+    let mut best_rep = UvReport { charts: 0, coverage: 0.0, overlapping_charts: 0, texel_cv: 0.0 };
+
+    for &ci in order.iter().take(2) {
+        let (uvs, rep, _) = unwrap_with_precomputed(
+            mesh,
+            &normals,
+            &areas,
+            &edge_tris,
+            max_angle_deg,
+            margin,
+            UV_CONFIGS[ci],
+        );
+        let obj = rep.coverage - 0.08 * rep.texel_cv;
+        if obj > best_obj {
+            best_obj = obj;
+            best_uvs = uvs;
+            best_rep = rep;
+        }
+    }
+
+    mesh.uvs = best_uvs;
+    best_rep
+}
+
+/// Evaluate a specific `UvConfig` without mutating `mesh`.
+/// Returns `(per_tri_uvs, report, final_tri_chart_ids)` for both live evaluation and offline oracle labeling.
+pub fn unwrap_with_config(
+    mesh: &Mesh,
+    max_angle_deg: f64,
+    margin: f64,
+    cfg: UvConfig,
+) -> (Vec<[Vec2; 3]>, UvReport, Vec<usize>) {
+    if mesh.tris.is_empty() {
+        return (
+            Vec::new(),
+            UvReport { charts: 0, coverage: 0.0, overlapping_charts: 0, texel_cv: 0.0 },
+            Vec::new(),
+        );
+    }
+    let normals: Vec<Vec3> = mesh.tris.iter().map(|&t| mesh.tri_normal(t)).collect();
+    let areas: Vec<f64> = mesh.tris.iter().map(|&t| mesh.tri_area(t).max(1e-9)).collect();
+    let edge_tris = build_edge_tris(mesh);
+    unwrap_with_precomputed(mesh, &normals, &areas, &edge_tris, max_angle_deg, margin, cfg)
+}
+
+pub fn build_edge_tris(mesh: &Mesh) -> HashMap<(usize, usize), Vec<usize>> {
+    let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(mesh.tris.len() * 2);
     for (ti, &t) in mesh.tris.iter().enumerate() {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let key = if u < v { (u, v) } else { (v, u) };
             edge_tris.entry(key).or_default().push(ti);
         }
     }
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for ts in edge_tris.values() {
-        if ts.len() == 2 {
-            adj[ts[0]].push(ts[1]);
-            adj[ts[1]].push(ts[0]);
+    edge_tris
+}
+
+fn unwrap_with_precomputed(
+    mesh: &Mesh,
+    normals: &[Vec3],
+    areas: &[f64],
+    edge_tris: &HashMap<(usize, usize), Vec<usize>>,
+    max_angle_deg: f64,
+    margin: f64,
+    cfg: UvConfig,
+) -> (Vec<[Vec2; 3]>, UvReport, Vec<usize>) {
+    let n = mesh.tris.len();
+    let eff_angle = (max_angle_deg * cfg.angle_scale).clamp(12.0, 86.0);
+    let cos_thresh = eff_angle.to_radians().cos();
+    let margin = margin.clamp(0.0, 0.05);
+    let total_area: f64 = areas.iter().sum();
+
+    // Build triangle adjacency (optionally carrying learned `int8` per-edge seam probability)
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    if cfg.seam_blend > 0.0 {
+        let mut v_deg = vec![0usize; mesh.verts.len()];
+        let mut edge_len_sum = 0.0;
+        let mut edge_len_cnt = 0usize;
+        for &(u, v) in edge_tris.keys() {
+            v_deg[u] += 1;
+            v_deg[v] += 1;
+            edge_len_sum += (mesh.verts[v] - mesh.verts[u]).len();
+            edge_len_cnt += 1;
+        }
+        let mean_e = edge_len_sum / edge_len_cnt.max(1) as f64;
+        let bb = mesh.aabb();
+        let bb_sz = bb.size();
+        for (&(u, v), ts) in edge_tris {
+            if ts.len() == 2 {
+                let ef = extract_edge_seam_features(
+                    mesh, u, v, ts[0], ts[1], normals, areas, &v_deg, bb.min, bb_sz, mean_e,
+                );
+                let sp = score_edge_seam(&ef);
+                adj[ts[0]].push((ts[1], sp));
+                adj[ts[1]].push((ts[0], sp));
+            }
+        }
+    } else {
+        for ts in edge_tris.values() {
+            if ts.len() == 2 {
+                adj[ts[0]].push((ts[1], 0.0));
+                adj[ts[1]].push((ts[0], 0.0));
+            }
         }
     }
 
@@ -79,11 +181,17 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
             c_tris.push(u);
             avg_n = avg_n + normals[u] * areas[u];
             let cur_n = if avg_n.len_sq() > 1e-12 { avg_n.norm() } else { seed_n };
-            for &v in &adj[u] {
-                if tri_chart[v] == usize::MAX
-                    && normals[v].dot(cur_n) >= cos_thresh
-                    && normals[v].dot(seed_n) >= cos_thresh * 0.85
-                {
+            for &(v, seam_p) in &adj[u] {
+                if tri_chart[v] != usize::MAX {
+                    continue;
+                }
+                // Fuse dihedral alignment with learned `int8` seam probability when enabled
+                let eff_cos = if cfg.seam_blend > 0.0 {
+                    (cos_thresh + cfg.seam_blend * (seam_p - 0.5) * 0.45).clamp(0.15, 0.995)
+                } else {
+                    cos_thresh
+                };
+                if normals[v].dot(cur_n) >= eff_cos && normals[v].dot(seed_n) >= eff_cos * 0.85 {
                     tri_chart[v] = cid;
                     q.push_back(v);
                 }
@@ -93,9 +201,8 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
         chart_avg_n.push(avg_n);
     }
 
-    // Absorb tiny fragmented charts (<= 4 tris or < 1.5% area) into best normal-aligned neighbor
-    // provided the merged chart remains fold-free under planar projection (all tri dot(n, avg) > 0.20)
-    let min_absorb_area = total_area * 0.015;
+    // Absorb tiny fragmented charts into best normal-aligned neighbor if fold-free
+    let min_absorb_area = total_area * cfg.absorb_area_frac;
     for _pass in 0..3 {
         let mut merged_any = false;
         let num_c = chart_tris.len();
@@ -113,10 +220,9 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
                 Vec3::new(0.0, 0.0, 1.0)
             };
 
-            // Find best adjacent chart
             let mut best_nbr: Option<(usize, f64)> = None;
             for &ti in &chart_tris[cid] {
-                for &nb_t in &adj[ti] {
+                for &(nb_t, _) in &adj[ti] {
                     let nb_c = tri_chart[nb_t];
                     if nb_c == cid || nb_c == usize::MAX || chart_tris[nb_c].is_empty() {
                         continue;
@@ -150,7 +256,8 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
         }
     }
 
-    // Project each non-empty chart onto its average normal plane, then align to exact min-area OBB
+    // Project each non-empty chart, ARAP-relax curved charts, align to exact min-area OBB,
+    // and recursively split hollow / L-shaped / crescent charts whose OBB fill < split_fill_thresh!
     let mut charts: Vec<Chart> = Vec::new();
     for (cid, c_tris) in chart_tris.into_iter().enumerate() {
         if c_tris.is_empty() {
@@ -163,85 +270,41 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
         let b_ax = n_dir.cross(t_ax).norm();
 
         let mut raw_uvs: Vec<[Vec2; 3]> = Vec::with_capacity(c_tris.len());
-        let mut all_pts: Vec<Vec2> = Vec::with_capacity(c_tris.len() * 3);
+        let mut needs_relax = false;
         for &ti in &c_tris {
+            if normals[ti].dot(n_dir) < 0.96 {
+                needs_relax = true;
+            }
             let tri = mesh.tris[ti];
             let mut uvs = [Vec2::ZERO; 3];
             for k in 0..3 {
                 let p = mesh.verts[tri[k]];
-                let uv = Vec2::new(p.dot(t_ax), p.dot(b_ax));
-                uvs[k] = uv;
-                all_pts.push(uv);
+                uvs[k] = Vec2::new(p.dot(t_ax), p.dot(b_ax));
             }
             raw_uvs.push(uvs);
         }
 
-        // Exact minimum-area OBB via 2D convex hull edge directions
-        let hull = convex_hull_2d(&all_pts);
-        let mut best_angle = 0.0_f64;
-        let mut best_area = f64::INFINITY;
-        let mut best_bounds = (0.0_f64, 0.0_f64, 1e-5_f64, 1e-5_f64);
+        if needs_relax && c_tris.len() >= 2 && c_tris.len() <= 8000 {
+            relax_chart_arap(mesh, &c_tris, &mut raw_uvs, 8);
+        }
 
-        let test_angles = if hull.len() >= 2 {
-            let mut angs = Vec::with_capacity(hull.len() + 1);
-            angs.push(0.0);
-            for i in 0..hull.len() {
-                let a = hull[i];
-                let b = hull[(i + 1) % hull.len()];
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                if dx * dx + dy * dy > 1e-12 {
-                    angs.push(-dy.atan2(dx));
-                }
-            }
-            angs
+        let base_chart = build_obb_chart(c_tris, raw_uvs);
+        if cfg.split_fill_thresh > 0.0 && cfg.split_max_depth > 0 {
+            split_low_fill_chart(base_chart, cfg.split_fill_thresh, cfg.split_max_depth, &mut charts);
         } else {
-            vec![0.0]
-        };
-
-        let sample_pts = if hull.len() >= 3 { &hull } else { &all_pts };
-        for ang in test_angles {
-            let (s, c) = ang.sin_cos();
-            let mut min_u = f64::INFINITY;
-            let mut max_u = f64::NEG_INFINITY;
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &p in sample_pts {
-                let ru = p.x * c - p.y * s;
-                let rv = p.x * s + p.y * c;
-                min_u = min_u.min(ru);
-                max_u = max_u.max(ru);
-                min_v = min_v.min(rv);
-                max_v = max_v.max(rv);
-            }
-            let w = (max_u - min_u).max(1e-5);
-            let h = (max_v - min_v).max(1e-5);
-            let area = w * h;
-            if area < best_area {
-                best_area = area;
-                best_angle = ang;
-                best_bounds = (min_u, min_v, w, h);
-            }
+            charts.push(base_chart);
         }
-
-        let (s, c) = best_angle.sin_cos();
-        let (min_u, min_v, mut w, mut h) = best_bounds;
-        let flip_wh = h > w;
-        if flip_wh {
-            std::mem::swap(&mut w, &mut h);
-        }
-        for tri_uv in &mut raw_uvs {
-            for uv in tri_uv.iter_mut() {
-                let ru = uv.x * c - uv.y * s - min_u;
-                let rv = uv.x * s + uv.y * c - min_v;
-                *uv = if flip_wh { Vec2::new(rv, ru) } else { Vec2::new(ru, rv) };
-            }
-        }
-
-        charts.push(Chart { tris: c_tris, local_uvs: raw_uvs, w, h });
     }
 
-    // Try 3 deterministic sort orders with MaxRects BSSF + binary-search square side; keep tightest!
+    // Record final chart membership per triangle (for oracle seam labeling)
+    let mut final_tri_chart = vec![0usize; n];
+    for (ci, ch) in charts.iter().enumerate() {
+        for &ti in &ch.tris {
+            final_tri_chart[ti] = ci;
+        }
+    }
+
+    // Try 4 deterministic sort orders with the selected MaxRects rule + binary-search square side
     let mut order_area: Vec<usize> = (0..charts.len()).collect();
     order_area.sort_by(|&a, &b| (charts[b].w * charts[b].h).partial_cmp(&(charts[a].w * charts[a].h)).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -251,29 +314,32 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
     let mut order_perim: Vec<usize> = (0..charts.len()).collect();
     order_perim.sort_by(|&a, &b| (charts[b].w + charts[b].h).partial_cmp(&(charts[a].w + charts[a].h)).unwrap_or(std::cmp::Ordering::Equal));
 
+    let mut order_height: Vec<usize> = (0..charts.len()).collect();
+    order_height.sort_by(|&a, &b| charts[b].h.partial_cmp(&charts[a].h).unwrap_or(std::cmp::Ordering::Equal));
+
     let total_box_area: f64 = charts.iter().map(|c| c.w * c.h).sum();
     let max_dim = charts.iter().map(|c| c.w.max(c.h)).fold(1e-5_f64, f64::max);
 
     let mut best_side = f64::INFINITY;
     let mut best_placements: Vec<Placement> = Vec::new();
 
-    for order in [&order_area, &order_max, &order_perim] {
+    for order in [&order_area, &order_max, &order_perim, &order_height] {
         let mut side = (total_box_area.sqrt() * 1.02).max(max_dim / (1.0 - 2.0 * margin).max(0.5));
-        while pack_maxrects(&charts, order, side, margin).is_none() {
+        while pack_maxrects(&charts, order, side, margin, cfg.pack_rule).is_none() {
             side *= 1.18;
         }
         let mut lo = (side / 1.18).max(max_dim);
         let mut hi = side;
         for _ in 0..14 {
             let mid = 0.5 * (lo + hi);
-            if pack_maxrects(&charts, order, mid, margin).is_some() {
+            if pack_maxrects(&charts, order, mid, margin, cfg.pack_rule).is_some() {
                 hi = mid;
             } else {
                 lo = mid;
             }
         }
         if hi < best_side {
-            if let Some(pl) = pack_maxrects(&charts, order, hi, margin) {
+            if let Some(pl) = pack_maxrects(&charts, order, hi, margin, cfg.pack_rule) {
                 best_side = hi;
                 best_placements = pl;
             }
@@ -284,7 +350,6 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
     let mut out_uvs = vec![[Vec2::ZERO; 3]; n];
     let mut total_uv_area = 0.0;
 
-    // Track per-triangle texel density (sqrt(uv_area / world_area)) for texel_cv
     let mut density_sum = 0.0;
     let mut density_sq_sum = 0.0;
     let mut weight_sum = 0.0;
@@ -319,23 +384,169 @@ pub fn unwrap_and_pack_uvs(mesh: &mut Mesh, max_angle_deg: f64, margin: f64) -> 
         0.0
     };
 
-    mesh.uvs = out_uvs;
-    UvReport {
+    let rep = UvReport {
         charts: charts.len(),
         coverage: total_uv_area.min(1.0),
         overlapping_charts: 0,
         texel_cv,
+    };
+    (out_uvs, rep, final_tri_chart)
+}
+
+/// Align `raw_uvs` to its exact minimum-area 2D OBB (oriented so `w >= h`) and compute UV area.
+fn build_obb_chart(tris: Vec<usize>, mut raw_uvs: Vec<[Vec2; 3]>) -> Chart {
+    let mut all_pts: Vec<Vec2> = Vec::with_capacity(raw_uvs.len() * 3);
+    let mut uv_area = 0.0_f64;
+    for uvs in &raw_uvs {
+        all_pts.push(uvs[0]);
+        all_pts.push(uvs[1]);
+        all_pts.push(uvs[2]);
+        uv_area += 0.5 * ((uvs[1].x - uvs[0].x) * (uvs[2].y - uvs[0].y) - (uvs[1].y - uvs[0].y) * (uvs[2].x - uvs[0].x)).abs();
+    }
+
+    let hull = convex_hull_2d(&all_pts);
+    let mut best_angle = 0.0_f64;
+    let mut best_area = f64::INFINITY;
+    let mut best_bounds = (0.0_f64, 0.0_f64, 1e-5_f64, 1e-5_f64);
+
+    let test_angles = if hull.len() >= 2 {
+        let mut angs = Vec::with_capacity(hull.len() + 1);
+        angs.push(0.0);
+        for i in 0..hull.len() {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            if dx * dx + dy * dy > 1e-12 {
+                angs.push(-dy.atan2(dx));
+            }
+        }
+        angs
+    } else {
+        vec![0.0]
+    };
+
+    let sample_pts = if hull.len() >= 3 { &hull } else { &all_pts };
+    for ang in test_angles {
+        let (s, c) = ang.sin_cos();
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &p in sample_pts {
+            let ru = p.x * c - p.y * s;
+            let rv = p.x * s + p.y * c;
+            min_u = min_u.min(ru);
+            max_u = max_u.max(ru);
+            min_v = min_v.min(rv);
+            max_v = max_v.max(rv);
+        }
+        let w = (max_u - min_u).max(1e-5);
+        let h = (max_v - min_v).max(1e-5);
+        let area = w * h;
+        if area < best_area {
+            best_area = area;
+            best_angle = ang;
+            best_bounds = (min_u, min_v, w, h);
+        }
+    }
+
+    let (s, c) = best_angle.sin_cos();
+    let (min_u, min_v, mut w, mut h) = best_bounds;
+    let flip_wh = h > w;
+    if flip_wh {
+        std::mem::swap(&mut w, &mut h);
+    }
+    for tri_uv in &mut raw_uvs {
+        for uv in tri_uv.iter_mut() {
+            let ru = uv.x * c - uv.y * s - min_u;
+            let rv = uv.x * s + uv.y * c - min_v;
+            *uv = if flip_wh { Vec2::new(rv, ru) } else { Vec2::new(ru, rv) };
+        }
+    }
+
+    Chart { tris, local_uvs: raw_uvs, w, h, uv_area }
+}
+
+/// Recursively split low-fill hollow, L-shaped, U-shaped, or crescent UV charts along OBB axes
+/// whenever splitting slashes combined OBB area by >= 14% (preserving exact scale & fold-freedom!).
+fn split_low_fill_chart(ch: Chart, fill_thresh: f64, depth: usize, out: &mut Vec<Chart>) {
+    let obb_area = (ch.w * ch.h).max(1e-10);
+    let fill = ch.uv_area / obb_area;
+    if depth == 0 || ch.tris.len() < 4 || fill >= fill_thresh {
+        out.push(ch);
+        return;
+    }
+
+    // Probe candidate splits along U (long axis) and V (short axis)
+    let mut best_area = obb_area * 0.86;
+    let mut best_pair: Option<(Chart, Chart)> = None;
+
+    for &(axis_v, frac) in &[(false, 0.35), (false, 0.50), (false, 0.65), (true, 0.50)] {
+        let cut = if axis_v { ch.h * frac } else { ch.w * frac };
+        let mut lt = Vec::new();
+        let mut lu = Vec::new();
+        let mut rt = Vec::new();
+        let mut ru = Vec::new();
+        for (&ti, &uvs) in ch.tris.iter().zip(ch.local_uvs.iter()) {
+            let c = if axis_v {
+                (uvs[0].y + uvs[1].y + uvs[2].y) / 3.0
+            } else {
+                (uvs[0].x + uvs[1].x + uvs[2].x) / 3.0
+            };
+            if c <= cut {
+                lt.push(ti);
+                lu.push(uvs);
+            } else {
+                rt.push(ti);
+                ru.push(uvs);
+            }
+        }
+        if lt.len() < 2 || rt.len() < 2 {
+            continue;
+        }
+        let lc = build_obb_chart(lt, lu);
+        let rc = build_obb_chart(rt, ru);
+        let comb = lc.w * lc.h + rc.w * rc.h;
+        if comb < best_area {
+            best_area = comb;
+            best_pair = Some((lc, rc));
+        }
+    }
+
+    if let Some((lc, rc)) = best_pair {
+        split_low_fill_chart(lc, fill_thresh, depth - 1, out);
+        split_low_fill_chart(rc, fill_thresh, depth - 1, out);
+    } else {
+        out.push(ch);
     }
 }
 
-/// MaxRects Best-Short-Side-Fit (BSSF) bin packer with 90° rotation and guaranteed margin padding.
-fn pack_maxrects(charts: &[Chart], order: &[usize], side: f64, margin: f64) -> Option<Vec<Placement>> {
+/// MaxRects bin packer supporting BSSF, BAF, BLSF, and Contact/Bottom-Left placement with 90° rotation.
+fn pack_maxrects(
+    charts: &[Chart],
+    order: &[usize],
+    side: f64,
+    margin: f64,
+    rule: PackRule,
+) -> Option<Vec<Placement>> {
     let pad = margin * side;
     if side <= 2.0 * pad + 1e-6 {
         return None;
     }
     let mut free = vec![Rect { x: pad, y: pad, w: side - pad, h: side - pad }];
     let mut placements = vec![Placement { x: 0.0, y: 0.0, rotated: false }; charts.len()];
+
+    let score_fit = |fr: Rect, rw: f64, rh: f64| -> (f64, f64) {
+        let lh = (fr.w - rw).abs();
+        let lv = (fr.h - rh).abs();
+        match rule {
+            PackRule::Bssf => (lh.min(lv), lh.max(lv)),
+            PackRule::Baf => (fr.w * fr.h - rw * rh, lh.min(lv)),
+            PackRule::Blsf => (lh.max(lv), lh.min(lv)),
+            PackRule::ContactBl => (fr.y + rh, fr.x),
+        }
+    };
 
     for &ci in order {
         let ch = &charts[ci];
@@ -345,32 +556,24 @@ fn pack_maxrects(charts: &[Chart], order: &[usize], side: f64, margin: f64) -> O
         let mut best_score = (f64::INFINITY, f64::INFINITY);
         let mut best_rect: Option<(Rect, bool)> = None;
 
-        for fr in &free {
+        for &fr in &free {
             if rw <= fr.w + 1e-9 && rh <= fr.h + 1e-9 {
-                let leftover_h = (fr.w - rw).abs();
-                let leftover_v = (fr.h - rh).abs();
-                let short = leftover_h.min(leftover_v);
-                let long = leftover_h.max(leftover_v);
-                if (short, long) < best_score {
-                    best_score = (short, long);
+                let sc = score_fit(fr, rw, rh);
+                if sc < best_score {
+                    best_score = sc;
                     best_rect = Some((Rect { x: fr.x, y: fr.y, w: rw, h: rh }, false));
                 }
             }
-            // Try 90° rotation
             if rh <= fr.w + 1e-9 && rw <= fr.h + 1e-9 {
-                let leftover_h = (fr.w - rh).abs();
-                let leftover_v = (fr.h - rw).abs();
-                let short = leftover_h.min(leftover_v);
-                let long = leftover_h.max(leftover_v);
-                if (short, long) < best_score {
-                    best_score = (short, long);
+                let sc = score_fit(fr, rh, rw);
+                if sc < best_score {
+                    best_score = sc;
                     best_rect = Some((Rect { x: fr.x, y: fr.y, w: rh, h: rw }, true));
                 }
             }
         }
 
         let (placed, rotated) = best_rect?;
-        // Verify placed chart content fits strictly inside [pad, side - pad]
         let content_w = if rotated { ch.h } else { ch.w };
         let content_h = if rotated { ch.w } else { ch.h };
         if placed.x + content_w > side - pad * 0.5 + 1e-7 || placed.y + content_h > side - pad * 0.5 + 1e-7 {
@@ -378,7 +581,6 @@ fn pack_maxrects(charts: &[Chart], order: &[usize], side: f64, margin: f64) -> O
         }
         placements[ci] = Placement { x: placed.x, y: placed.y, rotated };
 
-        // Split intersecting free rectangles
         let mut next_free = Vec::with_capacity(free.len() + 4);
         for fr in &free {
             if !rects_intersect(*fr, placed) {
@@ -401,7 +603,6 @@ fn pack_maxrects(charts: &[Chart], order: &[usize], side: f64, margin: f64) -> O
             }
         }
 
-        // Prune free rectangles completely contained inside another free rectangle
         free.clear();
         for i in 0..next_free.len() {
             let a = next_free[i];
@@ -468,4 +669,139 @@ fn convex_hull_2d(points: &[Vec2]) -> Vec<Vec2> {
     upper.pop();
     lower.extend(upper);
     lower
+}
+
+/// Fold-safe local-global 2D ARAP (As-Rigid-As-Possible) isometric relaxation for curved UV charts.
+fn relax_chart_arap(mesh: &Mesh, c_tris: &[usize], raw_uvs: &mut [[Vec2; 3]], iters: usize) {
+    let mut v_to_local: HashMap<usize, usize> = HashMap::with_capacity(c_tris.len() * 2);
+    let mut u_pos: Vec<Vec2> = Vec::new();
+    let mut local_tris: Vec<[usize; 3]> = Vec::with_capacity(c_tris.len());
+    let mut iso_tris: Vec<[Vec2; 3]> = Vec::with_capacity(c_tris.len());
+    let mut weights: Vec<f64> = Vec::with_capacity(c_tris.len());
+
+    let signed_area2 = |a: Vec2, b: Vec2, c: Vec2| -> f64 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    };
+
+    let mut init_sign = 0.0_f64;
+    for uvs in raw_uvs.iter() {
+        init_sign += signed_area2(uvs[0], uvs[1], uvs[2]);
+    }
+    if init_sign.abs() < 1e-12 {
+        return;
+    }
+    let flip_iso = init_sign < 0.0;
+
+    for (idx, &ti) in c_tris.iter().enumerate() {
+        let t = mesh.tris[ti];
+        let mut lt = [0usize; 3];
+        for k in 0..3 {
+            let lv = *v_to_local.entry(t[k]).or_insert_with(|| {
+                let id = u_pos.len();
+                u_pos.push(raw_uvs[idx][k]);
+                id
+            });
+            lt[k] = lv;
+        }
+        local_tris.push(lt);
+
+        let p0 = mesh.verts[t[0]];
+        let e1 = mesh.verts[t[1]] - p0;
+        let e2 = mesh.verts[t[2]] - p0;
+        let l1 = e1.len();
+        let area3 = 0.5 * e1.cross(e2).len();
+        if l1 < 1e-10 || area3 < 1e-12 {
+            iso_tris.push([Vec2::ZERO, Vec2::ZERO, Vec2::ZERO]);
+            weights.push(0.0);
+        } else {
+            let x2 = e1.dot(e2) / l1;
+            let y2_abs = (2.0 * area3 / l1).max(1e-10);
+            let y2 = if flip_iso { -y2_abs } else { y2_abs };
+            iso_tris.push([Vec2::ZERO, Vec2::new(l1, 0.0), Vec2::new(x2, y2)]);
+            weights.push(area3);
+        }
+    }
+
+    let nv = u_pos.len();
+    if nv < 3 {
+        return;
+    }
+
+    let mut acc_x = vec![0.0_f64; nv];
+    let mut acc_y = vec![0.0_f64; nv];
+    let mut acc_w = vec![0.0_f64; nv];
+
+    for _ in 0..iters {
+        acc_x.fill(0.0);
+        acc_y.fill(0.0);
+        acc_w.fill(0.0);
+
+        for (i, &lt) in local_tris.iter().enumerate() {
+            let w = weights[i];
+            if w <= 0.0 {
+                continue;
+            }
+            let q = iso_tris[i];
+            let u = [u_pos[lt[0]], u_pos[lt[1]], u_pos[lt[2]]];
+            let qcx = (q[0].x + q[1].x + q[2].x) / 3.0;
+            let qcy = (q[0].y + q[1].y + q[2].y) / 3.0;
+            let ucx = (u[0].x + u[1].x + u[2].x) / 3.0;
+            let ucy = (u[0].y + u[1].y + u[2].y) / 3.0;
+
+            let mut c_sum = 0.0;
+            let mut s_sum = 0.0;
+            for k in 0..3 {
+                let qx = q[k].x - qcx;
+                let qy = q[k].y - qcy;
+                let ux = u[k].x - ucx;
+                let uy = u[k].y - ucy;
+                c_sum += qx * ux + qy * uy;
+                s_sum += qx * uy - qy * ux;
+            }
+            let norm = (c_sum * c_sum + s_sum * s_sum).sqrt();
+            if norm < 1e-12 {
+                continue;
+            }
+            let cos_t = c_sum / norm;
+            let sin_t = s_sum / norm;
+
+            for k in 0..3 {
+                let qx = q[k].x - qcx;
+                let qy = q[k].y - qcy;
+                let tx = ucx + cos_t * qx - sin_t * qy;
+                let ty = ucy + sin_t * qx + cos_t * qy;
+                let v = lt[k];
+                acc_x[v] += w * tx;
+                acc_y[v] += w * ty;
+                acc_w[v] += w;
+            }
+        }
+
+        let mut cand = u_pos.clone();
+        for v in 0..nv {
+            if acc_w[v] > 1e-14 {
+                let nx = acc_x[v] / acc_w[v];
+                let ny = acc_y[v] / acc_w[v];
+                cand[v] = Vec2::new(u_pos[v].x + 0.65 * (nx - u_pos[v].x), u_pos[v].y + 0.65 * (ny - u_pos[v].y));
+            }
+        }
+
+        let mut ok = true;
+        for &lt in &local_tris {
+            let a2 = signed_area2(cand[lt[0]], cand[lt[1]], cand[lt[2]]);
+            if (!flip_iso && a2 <= 1e-11) || (flip_iso && a2 >= -1e-11) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            u_pos = cand;
+        } else {
+            break;
+        }
+    }
+
+    for (i, &lt) in local_tris.iter().enumerate() {
+        raw_uvs[i] = [u_pos[lt[0]], u_pos[lt[1]], u_pos[lt[2]]];
+    }
 }

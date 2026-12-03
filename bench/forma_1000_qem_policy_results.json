@@ -1,0 +1,108 @@
+{
+  "count": 1000,
+  "passed": 1000,
+  "failed": 0,
+  "pass_rate_pct": 100.0,
+  "total_wall_s": 9.68,
+  "by_stage": {
+    "ok": 1000
+  },
+  "forma_ms_median": 10.41,
+  "hullyeah_ms_median": 33.1,
+  "hullyeah_ms_p95": 116.79,
+  "uv_coverage_mean": 0.67,
+  "concavity_mean": 0.159,
+  "by_family": {
+    "beveled_enclosure": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 18.94,
+      "uv_area_mean": 0.705,
+      "concavity_mean": 0.5425,
+      "hulls_mean": 6.86
+    },
+    "concave_arch_bracket": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 9.73,
+      "uv_area_mean": 0.696,
+      "concavity_mean": 0.0082,
+      "hulls_mean": 2.22
+    },
+    "corrupted_scan_forma": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 13.13,
+      "uv_area_mean": 0.641,
+      "concavity_mean": 0.0226,
+      "hulls_mean": 1.88
+    },
+    "flange_multi_hole": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 56.23,
+      "uv_area_mean": 0.753,
+      "concavity_mean": 0.0542,
+      "hulls_mean": 3.29
+    },
+    "mug_vessel": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 75.03,
+      "uv_area_mean": 0.697,
+      "concavity_mean": 0.5064,
+      "hulls_mean": 6.82
+    },
+    "radial_assembly": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 42.37,
+      "uv_area_mean": 0.691,
+      "concavity_mean": 0.1695,
+      "hulls_mean": 7.93
+    },
+    "revolved_lathe": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 30.31,
+      "uv_area_mean": 0.602,
+      "concavity_mean": 0.0217,
+      "hulls_mean": 2.41
+    },
+    "threaded_bolt": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 108.58,
+      "uv_area_mean": 0.731,
+      "concavity_mean": 0.0651,
+      "hulls_mean": 3.01
+    },
+    "tubes_and_tori": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 31.48,
+      "uv_area_mean": 0.571,
+      "concavity_mean": 0.1802,
+      "hulls_mean": 2.04
+    },
+    "twisted_loft": {
+      "total": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "hy_ms_median": 13.96,
+      "uv_area_mean": 0.619,
+      "concavity_mean": 0.0198,
+      "hulls_mean": 1.38
+    }
+  },
+  "sample_failures": []
+}

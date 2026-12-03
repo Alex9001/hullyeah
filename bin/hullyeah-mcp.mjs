@@ -8,7 +8,7 @@ const TOOLS = {
     {
       name: "eval",
       description:
-        "Run transactional Hullyeah-Pipe v0.2 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: scan_fixture(statue|arch|chair|rock|crate,...). Ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.",
+        "Run transactional Hullyeah-Pipe v0.3 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts while reporting candidate diagnostics. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Ops: | weld(eps=); | repair_non_manifold(); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | rotate(x=,y=,z=); | reorient(up=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.",
       inputSchema: {
         type: "object",
         properties: {
@@ -19,16 +19,34 @@ const TOOLS = {
         required: ["code"],
       },
     },
-    { name: "inspect", description: "Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV, bake, hulls).", inputSchema: { type: "object", properties: {} } },
+    {
+      name: "inspect",
+      description:
+        "Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, LODs, collision hulls) without mutating state.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    {
+      name: "tx",
+      description: "O(1) copy-on-write state control: checkpoint, rollback, undo, or reset.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["checkpoint", "rollback", "undo", "reset"] },
+          tag: { type: "string" },
+        },
+        required: ["action"],
+      },
+    },
     {
       name: "export",
-      description: "Export conditioned asset to .glb (embedded baked PBR + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao PNG.",
+      description:
+        "Export conditioned asset to .glb (embedded baked PBR + LODs + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao/albedo PNG.",
       inputSchema: {
         type: "object",
         properties: {
           path: { type: "string" },
           include_hulls: { type: "boolean", default: true },
-          map: { type: "string", enum: ["studio", "normal", "ao"] },
+          map: { type: "string", enum: ["studio", "normal", "ao", "albedo"] },
         },
         required: ["path"],
       },
@@ -48,7 +66,7 @@ rl.on("line", (line) => {
   if (req.id === undefined) return;
 
   if (req.method === "initialize") {
-    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.2.0" } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.3.0" } } });
   } else if (req.method === "tools/list") {
     send({ jsonrpc: "2.0", id: req.id, result: TOOLS });
   } else if (req.method === "tools/call") {
@@ -66,12 +84,16 @@ rl.on("line", (line) => {
         text = r.text; isError = !r.ok;
       } else if (name === "inspect") {
         text = session.inspect();
+      } else if (name === "tx") {
+        const r = session.tx(a.action ?? "", a.tag ?? "default");
+        text = r.text; isError = !r.ok;
       } else if (name === "export") {
         const lower = String(a.path || "").toLowerCase();
         let fmt = lower.split(".").pop();
         if (fmt === "png") {
           if (a.map === "normal" || lower.endsWith("_normal.png") || lower.endsWith("normal.png")) fmt = "normal_png";
           else if (a.map === "ao" || lower.endsWith("_ao.png") || lower.endsWith("ao.png")) fmt = "ao_png";
+          else if (a.map === "albedo" || lower.endsWith("_albedo.png") || lower.endsWith("albedo.png")) fmt = "albedo_png";
         }
         const bytes = session.exportBytes(fmt, { includeHulls: a.include_hulls ?? true });
         writeFileSync(a.path, bytes);

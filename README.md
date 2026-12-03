@@ -1,23 +1,38 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 540 KB native (~300 KB `wasm-opt` WASM) pure-Rust, zero-dependency headless 3D scan & GenAI mesh conditioner, isotropic remesher, QEM decimator, OBB+MaxRects UV atlas packer, Fast-SDF-AO + Normal Map PBR baker, LOD generator, and CoACD-style convex collision hull engine built for AI agents — CLI, MCP server, and npm/WASM.**
+**A 637 KB native (469 KB WASM) pure-Rust, zero-dependency headless 3D scan & GenAI mesh conditioner, isotropic remesher, feature-preserving QEM decimator, adaptive OBB+MaxRects UV atlas packer, noise-free Multi-Cone SDF-AO + Normal + Albedo PBR baker, LOD generator, and CoACD-style convex collision hull engine — powered by 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
-Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry `.glb`, `.obj`, and `.stl` meshes into watertight, grounded, remeshed/decimated, tightly UV-packed, normal+AO-baked, multi-hull collision-ready game assets in milliseconds.
+Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / CAD `.glb`, `.obj`, and `.stl` meshes into watertight, grounded, remeshed/decimated, tightly UV-packed, normal+AO+albedo-baked, multi-LOD, multi-hull collision-ready game assets in milliseconds.
 
 ---
 
 ## Measured Head-to-Head (`macOS arm64`)
 
-| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.2 (`--strict`)** | Delta |
+| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.3 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **540 KB** CLI · **523 KB** MCP · **~300 KB** WASM (`wasm-opt -Oz`) | **~1,800× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **637 KB** CLI · **637 KB** MCP · **469 KB** WASM | **~1,500× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports) | Pure Rust |
-| **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **20 ms** wall (`3.5–14 ms` inner, *+ QEM + LODs + multi-hull*) | **~77× faster** |
+| **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **11–21 ms** (`M1`–`M4`) · **35.3 ms** median across 1,000 CAD/scan meshes | **~44×–77× faster** |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
-| **MCP Tool Schema Budget** | — | **562 `o200k` tokens** (native) · **478** (WASM) | Strictly `< 800` |
-| **UV Atlas Coverage (`v0.2` OBB + MaxRects BSSF)** | 61.7%–70.6% (C++ `xatlas`) | **58.1%** (`statue`, `texel_cv=0.04`) · **69.3%** (`arch`, `texel_cv=0.00`) | **+12–17 pp** vs v0.1 |
-| **CPU Normal + AO Bake (`Fast-SDF-AO` Hybrid)** | 141–549 ms (`Ray16`) · 479–1,720 ms (`Ray64`) | **41.4 ms** (`256²`) · **143.9 ms** (`512²`), `MAE=0.0121` vs `Ray64` | **3.4×–3.8×** vs `Ray16`, **11.6×–12.0×** vs `Ray64` |
-| **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + embedded glTF `normalTexture`/`occlusionTexture`/`TANGENT` | Verified |
+| **MCP Tool Schema Budget** | — | **636 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
+| **1,000-Model Held-Out Forma Stress Test** | — | **1,000 / 1,000 (100.0% PASS)** in **10.14 s** total (`P95 = 130.0 ms`, external `trimesh` oracle) | 10 families × 100 seeds |
+| **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
+| **CPU Normal + AO Bake (`256²` vs 64-spp RT)** | 594.5 ms (`Ray64`) | **66.8 ms** (`8.9×` faster), **`MAE = 0.0323`**, **`PSNR = 26.69 dB`**, **0 grain** | **-31.0% MAE**, **+2.25 dB** vs heuristic SDF-AO |
+| **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + embedded glTF `normalTexture`/`occlusionTexture`/`baseColorTexture`/`TANGENT`/`LOD1`/`LOD2` | Verified |
+
+### Compiled-In `int8` Kernel Micro-Models (`5,112 B` Total, Pure Rust `const i8`, Zero Deps)
+
+Distilled offline from exact geometric/raytraced oracles on strictly disjoint procedural Forma training meshes (`seeds 10000..10300`) and evaluated on held-out test meshes (`seeds 0..1000`):
+
+| # | Kernel Micro-Model | Module | Quantized Size | Held-Out Test Impact |
+|---|---|---|---:|---|
+| 1 | **Hull Split-Plane Scorer** | [`hull_policy.rs`](crates/hullyeah-core/src/hull_policy.rs) | `1,248 B` | **3.9× faster** 1,000-model wall (`44.4s → 10.1s`), **12.6× faster P95**, concavity `18.36% → 15.90%` |
+| 2a | **UV Per-Mesh Strategy Controller** | [`uv_policy.rs`](crates/hullyeah-core/src/uv_policy.rs) | `1,468 B` | **+6.4 pp** mean UV coverage across 1,000 models (`60.7% → 67.1%`, 10/10 families improved) |
+| 2b | **UV Per-Edge Seam Scorer** | [`uv_policy.rs`](crates/hullyeah-core/src/uv_policy.rs) | `748 B` | 88.4% seam-cut accuracy; up to `+17.4 pp` coverage on threaded bolts |
+| 3 | **QEM Feature-Preserving Multiplier** | [`qem_policy.rs`](crates/hullyeah-core/src/qem_policy.rs) | `796 B` | `LOD 120`: **-15.4%** max Hausdorff spike (`2.16% → 1.82%`), **-26.2%** volume drift (`3.88% → 2.86%`) |
+| 4 | **Multi-Cone SDF-AO Calibrator** | [`ao_policy.rs`](crates/hullyeah-core/src/ao_policy.rs) | `852 B` | `256²` bake vs 64-spp RT: **-31.0%** MAE, **+2.25 dB** PSNR, **-27.2%** crease MAE, zero grain |
+
+Reproducible benchmark & distillation scripts: [`bench/test_1000_forma.py`](bench/test_1000_forma.py) · [`bench/train_hull_policy.py`](bench/train_hull_policy.py) · [`bench/train_uv_policy.py`](bench/train_uv_policy.py) · [`bench/train_qem_policy.py`](bench/train_qem_policy.py) · [`bench/train_ao_policy.py`](bench/train_ao_policy.py).
 
 ### Phase-2 Blind LLM Ablation (`Hullyeah-Pipe` vs. Python `trimesh + xatlas + numpy + scipy`)
 

@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -11,8 +12,13 @@ use hullyeah_core::mesh::{generate_scan_fixture, AssetState};
 #[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
 use hullyeah_core::remesh::remesh_isotropic;
-use hullyeah_core::repair::{decimate_qem, fill_holes, fix_normals, normalize, prune_components, weld};
+use hullyeah_core::repair::{
+    decimate_qem, fill_holes, fix_normals, normalize, prune_components, reorient_up,
+    repair_non_manifold, rotate_euler, weld,
+};
 use hullyeah_core::uv::unwrap_and_pack_uvs;
+
+const MAX_HISTORY: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_timer() -> Instant { Instant::now() }
@@ -33,9 +39,9 @@ pub struct EvalOutcome {
 
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub asset: AssetState,
-    history: Vec<AssetState>,
-    checkpoints: BTreeMap<String, AssetState>,
+    pub asset: Arc<AssetState>,
+    history: VecDeque<Arc<AssetState>>,
+    checkpoints: BTreeMap<String, Arc<AssetState>>,
 }
 
 impl Default for Session {
@@ -47,10 +53,17 @@ impl Default for Session {
 impl Session {
     pub fn new() -> Self {
         Self {
-            asset: AssetState::new(),
-            history: Vec::new(),
+            asset: Arc::new(AssetState::new()),
+            history: VecDeque::new(),
             checkpoints: BTreeMap::new(),
         }
+    }
+
+    fn push_history(&mut self, snap: Arc<AssetState>) {
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(snap);
     }
 
     pub fn load_bytes(&mut self, name: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
@@ -63,38 +76,48 @@ impl Session {
             }
             other => return Err(format!("unsupported input mesh format '{other}' (use .glb, .obj, or .stl)")),
         };
-        self.history.push(self.asset.clone());
-        self.asset = AssetState {
+        let prev = Arc::clone(&self.asset);
+        self.push_history(prev);
+        self.asset = Arc::new(AssetState {
             mesh: m,
             high_mesh: None,
-            lods: Vec::new(),
+            lods: Arc::new(Vec::new()),
             hull_report: None,
             uv_report: None,
             bake_report: None,
-        };
+        });
         Ok(self.inspect())
     }
 
+    /// O(1) copy-on-write checkpoint (Arc pointer clone).
     pub fn checkpoint(&mut self, tag: &str) {
-        self.checkpoints.insert(tag.to_string(), self.asset.clone());
+        self.checkpoints.insert(tag.to_string(), Arc::clone(&self.asset));
     }
 
+    /// O(1) copy-on-write rollback to a named checkpoint.
     pub fn rollback(&mut self, tag: &str) -> Result<(), String> {
-        let snap = self.checkpoints.get(tag).cloned().ok_or_else(|| format!("unknown checkpoint '{tag}'"))?;
-        self.history.push(self.asset.clone());
+        let snap = self
+            .checkpoints
+            .get(tag)
+            .cloned()
+            .ok_or_else(|| format!("unknown checkpoint '{tag}'"))?;
+        let prev = Arc::clone(&self.asset);
+        self.push_history(prev);
         self.asset = snap;
         Ok(())
     }
 
+    /// O(1) copy-on-write undo of the previous mutation.
     pub fn undo(&mut self) -> Result<(), String> {
-        let prev = self.history.pop().ok_or_else(|| "nothing to undo".to_string())?;
+        let prev = self.history.pop_back().ok_or_else(|| "nothing to undo".to_string())?;
         self.asset = prev;
         Ok(())
     }
 
     pub fn reset(&mut self) {
-        self.history.push(self.asset.clone());
-        self.asset = AssetState::new();
+        let prev = Arc::clone(&self.asset);
+        self.push_history(prev);
+        self.asset = Arc::new(AssetState::new());
     }
 
     pub fn inspect(&self) -> String {
@@ -104,8 +127,8 @@ impl Session {
     pub fn eval(&mut self, script: &str, strict: bool) -> EvalOutcome {
         let t0 = start_timer();
         let prev_tris = self.asset.mesh.tris.len();
-        let snapshot = self.asset.clone();
-        let mut work = self.asset.clone();
+        let snapshot = Arc::clone(&self.asset);
+        let mut work = (*self.asset).clone();
         let mut errors: Vec<String> = Vec::new();
         let mut asserts: Vec<String> = Vec::new();
 
@@ -133,11 +156,12 @@ impl Session {
 
         let ok = errors.is_empty();
         let ms = elapsed_ms(t0);
+        // Report candidate `work` telemetry even on strict rollback so agents can diagnose contract failures!
+        let summary = format_summary(ok, ms, &work, prev_tris, &errors);
         if ok || !strict {
-            self.history.push(snapshot);
-            self.asset = work;
+            self.push_history(snapshot);
+            self.asset = Arc::new(work);
         }
-        let summary = format_summary(ok, ms, if ok || !strict { &self.asset } else { &self.asset }, prev_tris, &errors);
         EvalOutcome { ok, elapsed_ms: ms, summary, errors }
     }
 }
@@ -232,8 +256,9 @@ fn format_summary(ok: bool, ms: f64, asset: &AssetState, prev_tris: usize, error
         ));
     }
     if let Some(ref br) = asset.bake_report {
+        let alb_s = if br.albedo_png.is_some() { " albedo=yes" } else { "" };
         out.push_str(&format!(
-            "bake: res={}x{} texels={} mean_ao={:.2} avg_nrm_delta={:.1}deg\n",
+            "bake: res={}x{} texels={} mean_ao={:.2} avg_nrm_delta={:.1}deg{alb_s}\n",
             br.resolution, br.resolution, br.baked_texels, br.mean_ao, br.mean_normal_delta_deg
         ));
     }
@@ -363,7 +388,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 *asset = AssetState {
                     mesh: m,
                     high_mesh: None,
-                    lods: Vec::new(),
+                    lods: Arc::new(Vec::new()),
                     hull_report: None,
                     uv_report: None,
                     bake_report: None,
@@ -390,7 +415,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     *asset = AssetState {
                         mesh: m,
                         high_mesh: None,
-                        lods: Vec::new(),
+                        lods: Arc::new(Vec::new()),
                         hull_report: None,
                         uv_report: None,
                         bake_report: None,
@@ -405,6 +430,9 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
             "weld" => {
                 let eps = opt_f64_pos(&call, 0, "eps")?.unwrap_or(1e-4);
                 weld(&mut asset.mesh, eps);
+            }
+            "repair_non_manifold" | "fix_manifold" => {
+                repair_non_manifold(&mut asset.mesh);
             }
             "keep_largest" => {
                 let n = opt_f64_pos(&call, 0, "n")?.unwrap_or(1.0).max(1.0) as usize;
@@ -421,18 +449,34 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let max_edges = opt_f64_pos(&call, 0, "max_edges")?.unwrap_or(64.0).max(3.0) as usize;
                 fill_holes(&mut asset.mesh, max_edges);
             }
+            "rotate" => {
+                let rx = opt_f64(&call, "x")?.or(opt_f64_pos(&call, 0, "x")?).unwrap_or(0.0);
+                let ry = opt_f64(&call, "y")?.or(opt_f64_pos(&call, 1, "y")?).unwrap_or(0.0);
+                let rz = opt_f64(&call, "z")?.or(opt_f64_pos(&call, 2, "z")?).unwrap_or(0.0);
+                rotate_euler(&mut asset.mesh, rx, ry, rz);
+                if let Some(ref mut hm) = asset.high_mesh {
+                    rotate_euler(Arc::make_mut(hm), rx, ry, rz);
+                }
+            }
+            "reorient" | "up_axis" => {
+                let up = get_str(&call, 0, "up")?;
+                reorient_up(&mut asset.mesh, &up)?;
+                if let Some(ref mut hm) = asset.high_mesh {
+                    reorient_up(Arc::make_mut(hm), &up)?;
+                }
+            }
             "normalize" => {
                 let h = opt_f64(&call, "height")?;
                 let center = opt_bool(&call, "center")?.unwrap_or(true);
                 let ground = opt_bool(&call, "ground")?.unwrap_or(true);
                 normalize(&mut asset.mesh, h, center, ground);
                 if let Some(ref mut hm) = asset.high_mesh {
-                    normalize(hm, h, center, ground);
+                    normalize(Arc::make_mut(hm), h, center, ground);
                 }
             }
             "remesh" | "retopo" => {
                 if asset.high_mesh.is_none() {
-                    asset.high_mesh = Some(asset.mesh.clone());
+                    asset.high_mesh = Some(Arc::new(asset.mesh.clone()));
                 }
                 let target = opt_f64_pos(&call, 0, "tris")?
                     .or(opt_f64(&call, "target")?)
@@ -444,7 +488,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
             }
             "decimate" => {
                 if asset.high_mesh.is_none() {
-                    asset.high_mesh = Some(asset.mesh.clone());
+                    asset.high_mesh = Some(Arc::new(asset.mesh.clone()));
                 }
                 let target = opt_f64_pos(&call, 0, "tris")?
                     .or(opt_f64(&call, "target")?)
@@ -454,7 +498,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 asset.bake_report = None;
             }
             "lod" => {
-                asset.lods.clear();
+                let mut new_lods = Vec::new();
                 let ratios: Vec<f64> = if !call.pos.is_empty() {
                     call.pos.iter().filter_map(|v| v.as_f64().ok()).collect()
                 } else {
@@ -465,8 +509,9 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     let mut m = asset.mesh.clone();
                     let target = ((base_tris as f64) * r.clamp(0.05, 0.95)).round() as usize;
                     decimate_qem(&mut m, target.max(8));
-                    asset.lods.push((format!("LOD{}", i + 1), m));
+                    new_lods.push((format!("LOD{}", i + 1), m));
                 }
+                asset.lods = Arc::new(new_lods);
             }
             "uv_pack" => {
                 let angle = opt_f64(&call, "angle")?.unwrap_or(45.0);
@@ -483,9 +528,9 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     Some("ray") | Some("raytrace") => AoMode::Raytrace,
                     _ => AoMode::FastSdf,
                 };
-                let high = asset.high_mesh.as_ref().unwrap_or(&asset.mesh);
+                let high = asset.high_mesh.as_deref().unwrap_or(&asset.mesh);
                 let br = bake_pbr_maps_with_mode(&asset.mesh, high, res, samples, ao_mode)?;
-                asset.bake_report = Some(br);
+                asset.bake_report = Some(Arc::new(br));
             }
             "decompose" | "hulls" => {
                 let max_hulls = opt_f64(&call, "max_hulls")?
@@ -496,7 +541,7 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                     .unwrap_or(0.08);
                 let max_v = opt_f64(&call, "max_verts")?.unwrap_or(32.0) as usize;
                 let hr = decompose_convex_hulls(&asset.mesh, max_hulls, max_conc, max_v);
-                asset.hull_report = Some(hr);
+                asset.hull_report = Some(Arc::new(hr));
             }
             other => return Err(format!("unknown operation '{other}'")),
         }
@@ -584,28 +629,31 @@ fn opt_bool(c: &Call, key: &str) -> Result<Option<bool>, String> {
     match c.kw.get(key) { Some(v) => Ok(Some(v.as_bool()?)), None => Ok(None) }
 }
 
-/// Compact ~340-token zero-shot language reference.
+/// Compact ~360-token zero-shot language reference.
 pub fn spec_text() -> &'static str {
-    r#"# Hullyeah-Pipe v0.2 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
+    r#"# Hullyeah-Pipe v0.3 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
 Syntax: `name = source | op | op` (multi-line `|` ok, `#` comments).
 
 Sources:
-  load("raw_mesh.glb" | ".obj" | ".stl")
+  load("raw_mesh.glb" | ".obj" | ".stl")  # preserves glTF node transforms, UVs, colors & PNG albedo
   scan_fixture("statue"|"arch"|"chair"|"rock"|"crate", subdiv=6, noise=0, holes=0, floaters=0, flip=0, scale=1)
 
 Conditioning Pipeline (pure-Rust, zero external deps):
-  | weld(eps=1e-4)                        # spatial-hash weld + strip degenerate/duplicate tris
+  | weld(eps=1e-4)                        # 27-neighbor spatial weld + strip degenerate/duplicate tris
+  | repair_non_manifold()                 # prune non-manifold fins & split pinch vertices
   | keep_largest(1)                       # remove stray photogrammetry/GenAI floaters
   | prune_small(min_ratio=0.01)           # drop components < ratio of tris
   | fix_normals()                         # consistent dual-graph winding + positive outward volume
-  | fill_holes(max_edges=64)              # triangulate open boundary loops -> watertight
+  | fill_holes(max_edges=64)              # Newell-plane ear-clipping hole cap -> watertight
+  | rotate(x=0, y=0, z=0)                 # Euler rotation in degrees
+  | reorient(up="y")                      # convert source up-axis (y|-y|x|-x|z|-z) to Z-up
   | normalize(height=1.8, center=true, ground=true)
-  | remesh(tris=800, iters=3)             # Botsch-Kobbelt isotropic remesh + BVH re-projection
+  | remesh(tris=800, iters=3)             # crease-preserving Botsch-Kobbelt remesh + BVH projection
   | decimate(tris=1000)                   # Garland-Heckbert QEM manifold edge collapse
-  | lod(0.5, 0.25)                        # generate QEM LOD chain
-  | uv_pack(angle=45, margin=0.01)        # OBB + MaxRects BSSF UV atlas pack into [0,1]^2
-  | bake_maps(res=256, samples=16, ao="sdf") # high->low tangent Normal + Fast-SDF-AO embedded in .glb
-  | decompose(max_hulls=8, concavity=0.08, max_verts=32)  # CoACD-style convex collision hulls
+  | lod(0.5, 0.25)                        # generate & export QEM LOD chain (LOD1/LOD2)
+  | uv_pack(angle=45, margin=0.01)        # ARAP-relaxed OBB + MaxRects BSSF UV atlas in [0,1]^2
+  | bake_maps(res=256, samples=16, ao="sdf") # high->low Normal + Fast-SDF-AO + Albedo transfer in .glb
+  | decompose(max_hulls=8, concavity=0.08, max_verts=32)  # PCA+axis CoACD-style convex collision hulls
 
 Strict Game-Ready Contracts (standalone or piped `| assert(...)`, auto-rollback on fail):
   assert watertight                       # WT=ok, B=0, NM=0, WC=0
@@ -700,5 +748,39 @@ statue = scan_fixture("statue", subdiv=5, noise=0.004, holes=2, floaters=2, flip
 
         let out_bad = s.eval("assert(tris < 10)\n", true);
         assert!(!out_bad.ok, "parenthesized strict assert must enforce contract");
+    }
+
+    #[test]
+    fn dsl_rollback_diagnostics_and_new_ops() {
+        // Strict rollback on turn 1 must still report candidate mesh stats (not empty F=0!)
+        let mut s = Session::new();
+        let bad = r#"
+a = scan_fixture("rock", subdiv=4, holes=2, floaters=2)
+  | weld()
+  | repair_non_manifold()
+  | keep_largest(1)
+  | fix_normals()
+  | fill_holes()
+  | rotate(x=0, y=0, z=45)
+  | reorient(up="z")
+  | normalize(height=1.5)
+assert tris <= 5
+"#;
+        let out = s.eval(bad, true);
+        assert!(!out.ok);
+        assert!(out.summary.contains("ROLLBACK"));
+        assert!(out.summary.contains("WT=ok"), "rollback must display candidate telemetry:\n{}", out.summary);
+        assert_eq!(s.asset.mesh.tris.len(), 0, "session state must remain rolled back");
+
+        // Verify O(1) Arc CoW checkpoint & rollback
+        let ok_res = s.eval("m = scan_fixture(\"crate\", subdiv=3) | weld() | fix_normals() | normalize(height=1.0)\nassert watertight\n", true);
+        assert!(ok_res.ok, "{}", ok_res.summary);
+        s.checkpoint("base");
+        let base_ptr = Arc::as_ptr(&s.asset);
+        let dec_res = s.eval("| decimate(tris=24)\n", true);
+        assert!(dec_res.ok);
+        assert!(s.asset.mesh.tris.len() <= 28);
+        s.rollback("base").unwrap();
+        assert_eq!(Arc::as_ptr(&s.asset), base_ptr, "rollback must reuse O(1) Arc snapshot");
     }
 }

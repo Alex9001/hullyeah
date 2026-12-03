@@ -15,13 +15,13 @@ Hullyeah (`hullyeah-3d`) is a pure-Rust/WASM zero-dependency headless 3D scan & 
 }
 ```
 
-### Exposed Tools (strictly `< 600` `o200k` tokens total)
+### Exposed Tools (strictly `< 650` `o200k` tokens total, 100% parity across native & WASM MCP)
 | Tool | Purpose |
 |---|---|
-| `eval` | Execute transactional `Hullyeah-Pipe` v0.2 mesh conditioning code (`remesh`, `decimate`, `uv_pack`, `bake_maps`, `decompose`; `strict: true` auto-rolls back failed contracts, standalone or piped `\| assert(...)`). |
-| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, volume, bbox, UV coverage/`texel_cv`, baked maps, collision hulls) without mutating state. |
-| `tx` | O(1) copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`. |
-| `export` | Export conditioned asset to `.glb` (with embedded baked Normal/AO PBR + `TANGENT` + `UCX_*` collision hulls), `.obj`, `.stl`, OpenUSD `.usda`, Godot 4 `.tscn`, UV `.svg`, 4-view `.png`, or standalone baked `normal`/`ao` PNGs. |
+| `eval` | Execute transactional `Hullyeah-Pipe` v0.3 mesh conditioning code (`repair_non_manifold`, `rotate`, `reorient`, `remesh`, `decimate`, `lod`, `uv_pack`, `bake_maps`, `decompose`; `strict: true` auto-rolls back failed contracts while reporting candidate diagnostics, standalone or piped `\| assert(...)`). |
+| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, volume, bbox, UV coverage/`texel_cv`, baked maps, LODs, collision hulls) without mutating state. |
+| `tx` | O(1) `Arc` copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`. |
+| `export` | Export conditioned asset to `.glb` (with embedded compressed Normal/AO/Albedo PBR + `TANGENT` + `LOD1`/`LOD2` + `UCX_*` collision hulls), `.obj`, `.stl`, OpenUSD `.usda`, Godot 4 `.tscn`, UV `.svg`, 4-view `.png`, or standalone baked `normal`/`ao`/`albedo` PNGs. |
 
 ## 2. Shell CLI
 
@@ -47,3 +47,7 @@ assert hulls <= 8
 assert uv_coverage >= 0.30
 EOF
 ```
+
+## 3. Compiled-In `int8` Kernel Policies (`5.1 KB` Total, Zero Deps)
+
+Hullyeah embeds 5 bit-exact pure-Rust `const i8` micro-MLPs (`hull_policy.rs`, `uv_policy.rs` ×2, `qem_policy.rs`, `ao_policy.rs`) distilled offline from exact geometric/BVH/64-spp-raytraced oracles on disjoint Forma training seeds (`10000+`). They require zero external crates or runtime weights and run identically across native CLI/MCP (`637 KB`) and WASM (`469 KB`), achieving **1,000/1,000 (100.0%) PASS** in `10.14s` on the held-out Forma stress suite.

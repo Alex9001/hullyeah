@@ -4,6 +4,8 @@
 //! distance field + 4-tap SDF cone occlusion + 1-Lipschitz empty-sphere skip + short-range Contact BVH),
 //! eliminating Monte Carlo grain while running dramatically faster than brute-force hemisphere raytracing.
 
+use std::collections::HashMap;
+use crate::ao_policy::{extract_ao_features, predict_sdf_ao};
 use crate::bvh::TriBvh;
 use crate::io::encode_png;
 use crate::math::{Aabb, Vec2, Vec3};
@@ -18,18 +20,18 @@ pub enum AoMode {
 }
 
 /// Compact 3D isotropic Euclidean Unsigned Distance Field built in O(N^3) via exact separable EDT.
-struct SdfGrid {
+pub struct SdfGrid {
     nx: usize,
     ny: usize,
     nz: usize,
     min: Vec3,
-    voxel: f64,
+    pub voxel: f64,
     inv_voxel: f64,
     data: Vec<f32>,
 }
 
 impl SdfGrid {
-    fn build(mesh: &Mesh, target_dim: usize) -> Self {
+    pub fn build(mesh: &Mesh, target_dim: usize) -> Self {
         let bb = mesh.aabb();
         let sz = bb.size();
         let max_axis = sz.x.max(sz.y).max(sz.z).max(1e-4);
@@ -138,7 +140,7 @@ impl SdfGrid {
 
     /// Trilinearly sample world-space unsigned distance; points outside grid add exact box distance (1-Lipschitz).
     #[inline]
-    fn sample(&self, p: Vec3) -> f64 {
+    pub fn sample(&self, p: Vec3) -> f64 {
         let gx = (p.x - self.min.x) * self.inv_voxel;
         let gy = (p.y - self.min.y) * self.inv_voxel;
         let gz = (p.z - self.min.z) * self.inv_voxel;
@@ -160,32 +162,28 @@ impl SdfGrid {
             0.0
         };
 
-        let x0 = (cx.floor() as usize).min(self.nx - 2);
-        let y0 = (cy.floor() as usize).min(self.ny - 2);
-        let z0 = (cz.floor() as usize).min(self.nz - 2);
-        let tx = cx - x0 as f64;
-        let ty = cy - y0 as f64;
-        let tz = cz - z0 as f64;
+        let x0 = (cx as usize).min(self.nx - 2);
+        let y0 = (cy as usize).min(self.ny - 2);
+        let z0 = (cz as usize).min(self.nz - 2);
+        let tx = (cx - x0 as f64) as f32;
+        let ty = (cy - y0 as f64) as f32;
+        let tz = (cz - z0 as f64) as f32;
 
-        let idx = |x: usize, y: usize, z: usize| -> f64 {
-            self.data[(z * self.ny + y) * self.nx + x] as f64
-        };
-        let c000 = idx(x0, y0, z0);
-        let c100 = idx(x0 + 1, y0, z0);
-        let c010 = idx(x0, y0 + 1, z0);
-        let c110 = idx(x0 + 1, y0 + 1, z0);
-        let c001 = idx(x0, y0, z0 + 1);
-        let c101 = idx(x0 + 1, y0, z0 + 1);
-        let c011 = idx(x0, y0 + 1, z0 + 1);
-        let c111 = idx(x0 + 1, y0 + 1, z0 + 1);
+        let nx = self.nx;
+        let slice = nx * self.ny;
+        let o000 = z0 * slice + y0 * nx + x0;
+        let o010 = o000 + nx;
+        let o001 = o000 + slice;
+        let o011 = o010 + slice;
+        let d = &self.data;
 
-        let c00 = c000 + (c100 - c000) * tx;
-        let c10 = c010 + (c110 - c010) * tx;
-        let c01 = c001 + (c101 - c001) * tx;
-        let c11 = c011 + (c111 - c011) * tx;
+        let c00 = d[o000] + (d[o000 + 1] - d[o000]) * tx;
+        let c10 = d[o010] + (d[o010 + 1] - d[o010]) * tx;
+        let c01 = d[o001] + (d[o001 + 1] - d[o001]) * tx;
+        let c11 = d[o011] + (d[o011 + 1] - d[o011]) * tx;
         let c0 = c00 + (c10 - c00) * ty;
         let c1 = c01 + (c11 - c01) * ty;
-        c0 + (c1 - c0) * tz + extra
+        (c0 + (c1 - c0) * tz) as f64 + extra
     }
 }
 
@@ -288,9 +286,29 @@ pub fn bake_pbr_maps_with_mode(
         *n = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
     }
 
-    // Contact rays for Fast-SDF-AO hybrid (4-6 short rays only in concave creases) or full hemisphere rays for Raytrace
-    let contact_samples = if ao_mode == AoMode::FastSdf { samples.min(6) } else { samples };
-    let hemi_dirs = fibonacci_cosine_hemisphere(contact_samples);
+    // Shared area-weighted per-seam-vertex tangent basis (identical to glTF TANGENT VEC4 export!)
+    let corner_tangents = compute_seam_tangents(&low.verts, &low.tris, &low.uvs, &low_vnorms);
+
+    // Enable albedo transfer baking whenever `high` carries an albedo texture + UVs or vertex colors
+    let bake_albedo = (high.albedo_tex.is_some() && high.has_uvs()) || high.has_colors();
+    let mut albedo_rgb = if bake_albedo {
+        let mut buf = vec![0u8; w * h * 3];
+        for p in buf.chunks_exact_mut(3) {
+            p[0] = 189;
+            p[1] = 199;
+            p[2] = 214;
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    // Hemisphere directions are only needed for brute-force Raytrace mode; FastSdf uses zero-ray int8 Multi-Cone SDF-AO!
+    let hemi_dirs = if ao_mode == AoMode::Raytrace {
+        fibonacci_cosine_hemisphere(samples)
+    } else {
+        Vec::new()
+    };
 
     let mut norm_rgb = vec![128u8; w * h * 3];
     for p in norm_rgb.chunks_exact_mut(3) {
@@ -305,11 +323,6 @@ pub fn bake_pbr_maps_with_mode(
     let mut ao_sum = 0.0_f64;
     let mut normal_delta_deg_sum = 0.0_f64;
 
-    // Fast-SDF-AO 4-tap radii & weights (from wrong-nebula/Fast-SDF-AO)
-    const SDF_TAPS: [f64; 4] = [0.142857, 0.428571, 0.714286, 1.0];
-    const SDF_WEIGHTS: [f64; 4] = [1.0, 0.816667, 0.633333, 0.45];
-    const SDF_WEIGHT_SUM: f64 = 2.9;
-
     for (ti, &t) in low.tris.iter().enumerate() {
         let p0 = low.verts[t[0]];
         let p1 = low.verts[t[1]];
@@ -319,13 +332,15 @@ pub fn bake_pbr_maps_with_mode(
         let n1 = low_vnorms[t[1]];
         let n2 = low_vnorms[t[2]];
 
+        let (t0, h0) = corner_tangents[ti][0];
+        let (t1, h1) = corner_tangents[ti][1];
+        let (t2, h2) = corner_tangents[ti][2];
+
         // glTF UV coordinates: u = uv.x, v_gltf = 1.0 - uv.y (matches PNG row 0 at top)
         let uv_raw = low.uvs[ti];
         let uv0 = Vec2::new(uv_raw[0].x, 1.0 - uv_raw[0].y);
         let uv1 = Vec2::new(uv_raw[1].x, 1.0 - uv_raw[1].y);
         let uv2 = Vec2::new(uv_raw[2].x, 1.0 - uv_raw[2].y);
-
-        let (tri_t, tri_b_raw) = compute_tri_tangent(p0, p1, p2, uv0, uv1, uv2);
 
         let x0 = uv0.x * w as f64;
         let y0 = uv0.y * h as f64;
@@ -361,19 +376,20 @@ pub fn bake_pbr_maps_with_mode(
                 let n_low_raw = n0 * w0 + n1 * w1 + n2 * w2;
                 let n_low = if n_low_raw.len_sq() > 1e-18 { n_low_raw.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
 
-                // Gram-Schmidt orthonormal tangent frame (matches glTF TANGENT VEC4)
-                let t_orth = tri_t - n_low * n_low.dot(tri_t);
+                // Interpolated vertex tangent frame (exact match to glTF vertex shader TANGENT VEC4!)
+                let t_interp = t0 * w0 + t1 * w1 + t2 * w2;
+                let t_orth = t_interp - n_low * n_low.dot(t_interp);
                 let t_vec = if t_orth.len_sq() > 1e-14 {
                     t_orth.norm()
                 } else {
                     let up = if n_low.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
                     up.cross(n_low).norm()
                 };
-                let handedness = if n_low.cross(t_vec).dot(tri_b_raw) < 0.0 { -1.0 } else { 1.0 };
+                let handedness = if h0 * w0 + h1 * w1 + h2 * w2 < 0.0 { -1.0 } else { 1.0 };
                 let b_vec = n_low.cross(t_vec) * handedness;
 
-                // Cage-free high-to-low surface projection
-                let (p_hi, n_hi) = project_to_high(&bvh, pos, n_low, max_ray_dist);
+                // Cage-free high-to-low surface projection (returns hit triangle & barycentrics for albedo transfer)
+                let (p_hi, n_hi, hi_hit) = project_to_high_bary(&bvh, pos, n_low, max_ray_dist);
 
                 // Tangent-space normal map encoding
                 let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
@@ -388,46 +404,18 @@ pub fn bake_pbr_maps_with_mode(
                 norm_rgb[idx * 3 + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                 norm_rgb[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
 
-                // Ambient Occlusion: Fast-SDF-AO Hybrid (default) or full BVH raytrace
-                let ao = if let Some(ref sdf) = sdf_opt {
-                    // 1) Fast-SDF-AO 4-tap SDF cone occlusion along surface normal (noise-free, ~60ns!)
-                    let bias = sdf.voxel * 0.35;
-                    let mut occ_weighted = 0.0;
-                    for k in 0..4 {
-                        let r = SDF_TAPS[k] * ao_radius;
-                        let d = sdf.sample(p_hi + n_hi * r);
-                        let occ = ((r - d - bias) / r).clamp(0.0, 1.0);
-                        occ_weighted += SDF_WEIGHTS[k] * occ;
-                    }
-                    let sdf_ao = (1.0 - 0.92 * occ_weighted / SDF_WEIGHT_SUM).clamp(0.0, 1.0);
+                // Optional Albedo / Color transfer from `high` onto low-poly UV atlas
+                if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut albedo_rgb, hi_hit) {
+                    let col = sample_high_albedo(high, hi_ti, hb);
+                    alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
 
-                    // 2) 1-Lipschitz empty-sphere contact skip:
-                    //    If d(p_hi + n_hi * kR) >= kR * 0.85 (or open convex surface), skip BVH completely!
-                    let contact_r = (sdf.voxel * 2.0).min(ao_radius * 0.30);
-                    let empty_probe = sdf.sample(p_hi + n_hi * contact_r);
-                    if sdf_ao >= 0.98 || empty_probe >= contact_r * 0.82 {
-                        sdf_ao
-                    } else {
-                        // Tight crease: run short-range Contact BVH rays (max distance = contact_r * 1.5)
-                        let ao_orig = p_hi + n_hi * ray_eps;
-                        let up = if n_hi.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-                        let ao_t = up.cross(n_hi).norm();
-                        let ao_b = n_hi.cross(ao_t).norm();
-                        let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f64
-                            * (std::f64::consts::TAU / 65536.0);
-                        let (ss, cs) = spin.sin_cos();
-                        let mut hits = 0usize;
-                        for d in &hemi_dirs {
-                            let rx = d.x * cs - d.y * ss;
-                            let ry = d.x * ss + d.y * cs;
-                            let world_dir = (ao_t * rx + ao_b * ry + n_hi * d.z).norm();
-                            if bvh.any_hit(ao_orig, world_dir, ray_eps, contact_r * 1.5) {
-                                hits += 1;
-                            }
-                        }
-                        let contact_ao = 1.0 - (hits as f64 / hemi_dirs.len() as f64);
-                        sdf_ao.min(0.55 * sdf_ao + 0.45 * contact_ao)
-                    }
+                // Ambient Occlusion: Noise-free int8 Multi-Cone SDF-AO Calibrator (default) or full BVH raytrace
+                let ao = if let Some(ref sdf) = sdf_opt {
+                    let feat = extract_ao_features(sdf, &bb, p_hi, n_hi, n_low, ao_radius);
+                    predict_sdf_ao(&feat)
                 } else {
                     // Brute-force Monte Carlo hemisphere BVH raytracing
                     let ao_orig = p_hi + n_hi * ray_eps;
@@ -465,10 +453,11 @@ pub fn bake_pbr_maps_with_mode(
     }
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
-    dilate_gutter(&mut norm_rgb, &mut ao_rgb, &mut mask, w, h, 8);
+    dilate_gutter(&mut norm_rgb, &mut ao_rgb, albedo_rgb.as_deref_mut(), &mut mask, w, h, 8);
 
     let normal_png = encode_png(res, res, &norm_rgb);
     let ao_png = encode_png(res, res, &ao_rgb);
+    let albedo_png = albedo_rgb.as_ref().map(|buf| encode_png(res, res, buf));
     let denom_t = baked_texels.max(1) as f64;
 
     Ok(BakeReport {
@@ -479,24 +468,128 @@ pub fn bake_pbr_maps_with_mode(
         mean_normal_delta_deg: normal_delta_deg_sum / denom_t,
         normal_png,
         ao_png,
+        albedo_png,
     })
 }
 
-fn project_to_high(bvh: &TriBvh, pos: Vec3, n_low: Vec3, max_dist: f64) -> (Vec3, Vec3) {
+fn project_to_high_bary(
+    bvh: &TriBvh,
+    pos: Vec3,
+    n_low: Vec3,
+    max_dist: f64,
+) -> (Vec3, Vec3, Option<(usize, [f64; 3])>) {
     let ray_start = pos + n_low * max_dist;
     let ray_dir = n_low * -1.0;
-    if let Some((t, nh, _)) = bvh.ray_hit(ray_start, ray_dir, 0.0, max_dist * 2.0) {
+    if let Some((t, nh, ti, bary)) = bvh.ray_hit_bary(ray_start, ray_dir, 0.0, max_dist * 2.0) {
         if nh.dot(n_low) > 0.05 {
-            return (ray_start + ray_dir * t, nh);
+            return (ray_start + ray_dir * t, nh, Some((ti, bary)));
         }
     }
-    if let Some((pt, nh, _, _)) = bvh.closest_point(pos) {
-        if nh.dot(n_low) >= 0.0 {
-            return (pt, nh);
-        }
-        return (pt, nh * -1.0);
+    if let Some((pt, nh, ti, bary, _)) = bvh.closest_point_bary(pos) {
+        let out_n = if nh.dot(n_low) >= 0.0 { nh } else { nh * -1.0 };
+        return (pt, out_n, Some((ti, bary)));
     }
-    (pos, n_low)
+    (pos, n_low, None)
+}
+
+fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
+    let mut col = [1.0, 1.0, 1.0];
+    let mut has_any = false;
+    if let Some(ref tex) = high.albedo_tex {
+        if let Some(uv3) = high.uvs.get(tri_idx) {
+            let u = uv3[0].x * bary[0] + uv3[1].x * bary[1] + uv3[2].x * bary[2];
+            let v_obj = uv3[0].y * bary[0] + uv3[1].y * bary[1] + uv3[2].y * bary[2];
+            let s = tex.sample_bilinear(u, 1.0 - v_obj);
+            col = [s[0], s[1], s[2]];
+            has_any = true;
+        }
+    }
+    if high.has_colors() {
+        if let Some(&t) = high.tris.get(tri_idx) {
+            let c0 = high.colors[t[0]];
+            let c1 = high.colors[t[1]];
+            let c2 = high.colors[t[2]];
+            let vc = [
+                c0[0] as f64 * bary[0] + c1[0] as f64 * bary[1] + c2[0] as f64 * bary[2],
+                c0[1] as f64 * bary[0] + c1[1] as f64 * bary[1] + c2[1] as f64 * bary[2],
+                c0[2] as f64 * bary[0] + c1[2] as f64 * bary[1] + c2[2] as f64 * bary[2],
+            ];
+            if has_any {
+                col = [col[0] * vc[0], col[1] * vc[1], col[2] * vc[2]];
+            } else {
+                col = vc;
+                has_any = true;
+            }
+        }
+    }
+    if has_any { col } else { [0.74, 0.78, 0.84] }
+}
+
+/// Compute area-weighted per-seam-vertex orthonormal tangent frames `(tangent, handedness)`
+/// in glTF UV space. Shared verbatim between `bake_pbr_maps_with_mode` and `export_glb` so baked
+/// normal maps align seamlessly with vertex-interpolated glTF `TANGENT` attributes.
+pub(crate) fn compute_seam_tangents(
+    verts: &[Vec3],
+    tris: &[[usize; 3]],
+    tri_uvs: &[[Vec2; 3]],
+    v_norms: &[Vec3],
+) -> Vec<[(Vec3, f64); 3]> {
+    let mut key_map: HashMap<(usize, i32, i32), usize> = HashMap::with_capacity(verts.len() * 2);
+    let mut acc_t: Vec<Vec3> = Vec::new();
+    let mut acc_b: Vec<Vec3> = Vec::new();
+    let mut acc_n: Vec<Vec3> = Vec::new();
+    let mut tri_keys: Vec<[usize; 3]> = Vec::with_capacity(tris.len());
+
+    for (ti, &t) in tris.iter().enumerate() {
+        let u3 = tri_uvs.get(ti).copied().unwrap_or([Vec2::ZERO; 3]);
+        let p0 = verts[t[0]];
+        let p1 = verts[t[1]];
+        let p2 = verts[t[2]];
+        let uv0 = Vec2::new(u3[0].x, 1.0 - u3[0].y);
+        let uv1 = Vec2::new(u3[1].x, 1.0 - u3[1].y);
+        let uv2 = Vec2::new(u3[2].x, 1.0 - u3[2].y);
+        let area = 0.5 * (p1 - p0).cross(p2 - p0).len().max(1e-10);
+        let (tri_t, tri_b) = compute_tri_tangent(p0, p1, p2, uv0, uv1, uv2);
+        let wt = tri_t * area;
+        let wb = tri_b * area;
+
+        let mut ks = [0usize; 3];
+        for k in 0..3 {
+            let vi = t[k];
+            let uv = u3[k];
+            let key = (vi, (uv.x * 1e4).round() as i32, (uv.y * 1e4).round() as i32);
+            let id = *key_map.entry(key).or_insert_with(|| {
+                let nid = acc_t.len();
+                acc_t.push(Vec3::ZERO);
+                acc_b.push(Vec3::ZERO);
+                acc_n.push(v_norms[vi]);
+                nid
+            });
+            acc_t[id] = acc_t[id] + wt;
+            acc_b[id] = acc_b[id] + wb;
+            ks[k] = id;
+        }
+        tri_keys.push(ks);
+    }
+
+    let mut solved: Vec<(Vec3, f64)> = Vec::with_capacity(acc_t.len());
+    for i in 0..acc_t.len() {
+        let n = acc_n[i];
+        let t_orth = acc_t[i] - n * n.dot(acc_t[i]);
+        let tv = if t_orth.len_sq() > 1e-14 {
+            t_orth.norm()
+        } else {
+            let up = if n.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+            up.cross(n).norm()
+        };
+        let w = if n.cross(tv).dot(acc_b[i]) < 0.0 { -1.0 } else { 1.0 };
+        solved.push((tv, w));
+    }
+
+    tri_keys
+        .into_iter()
+        .map(|ks| [solved[ks[0]], solved[ks[1]], solved[ks[2]]])
+        .collect()
 }
 
 fn compute_tri_tangent(p0: Vec3, p1: Vec3, p2: Vec3, uv0: Vec2, uv1: Vec2, uv2: Vec2) -> (Vec3, Vec3) {
@@ -532,9 +625,18 @@ fn fibonacci_cosine_hemisphere(n: usize) -> Vec<Vec3> {
     dirs
 }
 
-fn dilate_gutter(norm: &mut [u8], ao: &mut [u8], mask: &mut [bool], w: usize, h: usize, passes: usize) {
+fn dilate_gutter(
+    norm: &mut [u8],
+    ao: &mut [u8],
+    mut albedo: Option<&mut [u8]>,
+    mask: &mut [bool],
+    w: usize,
+    h: usize,
+    passes: usize,
+) {
     let mut next_norm = norm.to_vec();
     let mut next_ao = ao.to_vec();
+    let mut next_alb = albedo.as_deref().map(|a| a.to_vec());
     let mut next_mask = mask.to_vec();
 
     for _ in 0..passes {
@@ -549,6 +651,9 @@ fn dilate_gutter(norm: &mut [u8], ao: &mut [u8], mask: &mut [bool], w: usize, h:
                 let mut ng = 0u32;
                 let mut nb = 0u32;
                 let mut ar = 0u32;
+                let mut cr = 0u32;
+                let mut cg = 0u32;
+                let mut cb = 0u32;
                 let mut cnt = 0u32;
                 for dy in -1isize..=1 {
                     let ny = y as isize + dy;
@@ -563,6 +668,11 @@ fn dilate_gutter(norm: &mut [u8], ao: &mut [u8], mask: &mut [bool], w: usize, h:
                             ng += norm[nidx * 3 + 1] as u32;
                             nb += norm[nidx * 3 + 2] as u32;
                             ar += ao[nidx * 3] as u32;
+                            if let Some(ref alb) = albedo {
+                                cr += alb[nidx * 3] as u32;
+                                cg += alb[nidx * 3 + 1] as u32;
+                                cb += alb[nidx * 3 + 2] as u32;
+                            }
                             cnt += 1;
                         }
                     }
@@ -575,6 +685,11 @@ fn dilate_gutter(norm: &mut [u8], ao: &mut [u8], mask: &mut [bool], w: usize, h:
                     next_ao[idx * 3] = av;
                     next_ao[idx * 3 + 1] = av;
                     next_ao[idx * 3 + 2] = av;
+                    if let Some(ref mut nalb) = next_alb {
+                        nalb[idx * 3] = (cr / cnt) as u8;
+                        nalb[idx * 3 + 1] = (cg / cnt) as u8;
+                        nalb[idx * 3 + 2] = (cb / cnt) as u8;
+                    }
                     next_mask[idx] = true;
                     changed = true;
                 }
@@ -582,6 +697,9 @@ fn dilate_gutter(norm: &mut [u8], ao: &mut [u8], mask: &mut [bool], w: usize, h:
         }
         norm.copy_from_slice(&next_norm);
         ao.copy_from_slice(&next_ao);
+        if let (Some(ref mut alb), Some(ref nalb)) = (&mut albedo, &next_alb) {
+            alb.copy_from_slice(nalb);
+        }
         mask.copy_from_slice(&next_mask);
         if !changed {
             break;

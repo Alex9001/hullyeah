@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use crate::math::{Aabb, Vec3};
+use crate::hull_policy::{extract_plane_features, score_plane, SPLIT_FRACS};
+use crate::math::{pca_axes, Aabb, Vec3};
 use crate::mesh::{ConvexHull, HullReport, Mesh};
 
 /// Exact 3D incremental Quickhull (zero external crates).
@@ -74,12 +75,27 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
         return None;
     }
 
-    // Orient tetrahedron so all 4 faces point strictly outward
+    // Orient tetrahedron so all 4 faces point strictly outward from interior centroid `inner_c`
+    let inner_c = (pts[i0] + pts[i1] + pts[i2] + pts[i3]) * 0.25;
     let mut faces: Vec<[usize; 3]> = if (pts[i3] - pts[i0]).dot(n012) > 0.0 {
         vec![[i0, i2, i1], [i0, i1, i3], [i1, i2, i3], [i2, i0, i3]]
     } else {
         vec![[i0, i1, i2], [i0, i3, i1], [i1, i3, i2], [i2, i3, i0]]
     };
+
+    let mut raw_bb = Aabb::empty();
+    for &p in &pts {
+        raw_bb.expand(p);
+    }
+    let diag = raw_bb.size().len().max(1e-4);
+    if best_h < diag * 5e-4 {
+        return None;
+    }
+    // Scale-relative tolerances: keep every dihedral strictly convex by > 1e-5*diag so f32
+    // GLB quantization (~1.2e-7*diag) can NEVER flip a convex hull edge into a micro-concavity!
+    let insert_eps = (diag * 4e-4).max(1e-4);
+    let strict_margin = (diag * 1e-5).max(1e-6);
+    let vis_eps = (diag * 1e-9).max(1e-11);
 
     let face_plane = |f: [usize; 3]| -> (Vec3, f64) {
         let a = pts[f[0]];
@@ -88,25 +104,22 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
     };
 
     let mut used_count = 4usize;
-    let mut in_hull = vec![false; pts.len()];
-    in_hull[i0] = true;
-    in_hull[i1] = true;
-    in_hull[i2] = true;
-    in_hull[i3] = true;
+    let mut rejects = 0usize;
+    let mut active: Vec<usize> = (0..pts.len())
+        .filter(|&i| i != i0 && i != i1 && i != i2 && i != i3)
+        .collect();
 
-    // Step 2: Incrementally insert the farthest exterior point (up to `max_verts` hull vertices)
-    let eps = 1e-5;
-    while used_count < max_verts {
-        // Precompute planes
+    // Step 2: Incrementally insert the farthest exterior point (up to `max_verts` hull vertices),
+    // enforcing simple-cycle horizon topology and f32-safe strict outward convexity at every step.
+    while used_count < max_verts && !active.is_empty() && rejects < 16 {
         let planes: Vec<(Vec3, f64)> = faces.iter().map(|&f| face_plane(f)).collect();
 
-        // Find globally farthest point outside any face
+        // Find globally farthest point outside any face while pruning interior points
         let mut best_pt: Option<usize> = None;
-        let mut best_dist = eps;
-        for (pi, &p) in pts.iter().enumerate() {
-            if in_hull[pi] {
-                continue;
-            }
+        let mut best_dist = insert_eps;
+        let mut next_active = Vec::with_capacity(active.len());
+        for &pi in &active {
+            let p = pts[pi];
             let mut max_outside = 0.0_f64;
             for &(n, d) in &planes {
                 let dist = n.dot(p) - d;
@@ -114,45 +127,73 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
                     max_outside = dist;
                 }
             }
-            if max_outside > best_dist {
-                best_dist = max_outside;
-                best_pt = Some(pi);
+            if max_outside > insert_eps {
+                next_active.push(pi);
+                if max_outside > best_dist {
+                    best_dist = max_outside;
+                    best_pt = Some(pi);
+                }
             }
         }
+        active = next_active;
 
         let Some(p_idx) = best_pt else { break };
+        active.retain(|&i| i != p_idx);
         let p = pts[p_idx];
 
-        // Collect all faces visible from `p`
+        // Collect all faces visible from `p` (strictly positive distance)
         let mut visible = vec![false; faces.len()];
         let mut vis_cnt = 0usize;
         for (fi, &(n, d)) in planes.iter().enumerate() {
-            if n.dot(p) - d > eps * 0.5 {
+            if n.dot(p) - d > vis_eps {
                 visible[fi] = true;
                 vis_cnt += 1;
             }
         }
         if vis_cnt == 0 {
-            break;
+            continue;
         }
 
-        // Horizon edges = directed edges of visible faces whose reverse edge is NOT also on a visible face
-        let mut vis_edges: HashSet<(usize, usize)> = HashSet::with_capacity(vis_cnt * 3);
-        for (fi, &f) in faces.iter().enumerate() {
-            if visible[fi] {
-                vis_edges.insert((f[0], f[1]));
-                vis_edges.insert((f[1], f[2]));
-                vis_edges.insert((f[2], f[0]));
+        // Expand visible set to absorb any nearly-coplanar face touching the horizon so the
+        // horizon is a single simple closed cycle with strictly convex dihedral margins!
+        let mut horizon = extract_horizon(&faces, &visible);
+        for _expand in 0..8 {
+            if is_simple_cycle(&horizon)
+                && new_faces_valid(&pts, &horizon, p_idx, inner_c, &faces, &visible, &planes, strict_margin)
+            {
+                break;
             }
-        }
-        let mut horizon: Vec<(usize, usize)> = Vec::new();
-        for &(u, v) in &vis_edges {
-            if !vis_edges.contains(&(v, u)) {
-                horizon.push((u, v));
+            let mut expanded = false;
+            for (fi, &f) in faces.iter().enumerate() {
+                if visible[fi] {
+                    continue;
+                }
+                let touches_hor = horizon.iter().any(|&(u, v)| {
+                    (f[0] == v && f[1] == u) || (f[1] == v && f[2] == u) || (f[2] == v && f[0] == u)
+                });
+                if !touches_hor {
+                    continue;
+                }
+                let (n, d) = planes[fi];
+                if n.dot(p) - d > -strict_margin * 4.0 {
+                    visible[fi] = true;
+                    vis_cnt += 1;
+                    expanded = true;
+                }
             }
+            if !expanded {
+                break;
+            }
+            horizon = extract_horizon(&faces, &visible);
         }
-        if horizon.len() < 3 {
-            break;
+
+        // Strict topological & geometric safety gate
+        if vis_cnt >= faces.len()
+            || !is_simple_cycle(&horizon)
+            || !new_faces_valid(&pts, &horizon, p_idx, inner_c, &faces, &visible, &planes, strict_margin)
+        {
+            rejects += 1;
+            continue;
         }
 
         // Keep non-visible faces and stitch horizon edges to `p_idx`
@@ -166,7 +207,6 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
             next_faces.push([u, v, p_idx]);
         }
         faces = next_faces;
-        in_hull[p_idx] = true;
         used_count += 1;
     }
 
@@ -202,54 +242,231 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
         vol6 = -vol6;
     }
 
+    let vol = vol6 / 6.0;
+    if vol < diag * diag * diag * 1e-6 {
+        return None;
+    }
+
     Some(ConvexHull {
         name: name.into(),
         verts: h_verts,
         tris: h_tris,
-        volume: vol6 / 6.0,
+        volume: vol,
         aabb: bb,
     })
 }
 
-/// Partition triangle indices by clipping/sorting against plane `p[axis] = cut`.
-/// Returns `(left_tris, right_tris, left_pts, right_pts)` where straddling triangles are
-/// clipped cleanly against the cut plane so child hulls fit tight with zero overhang!
-fn split_by_plane(
-    mesh: &Mesh,
-    tri_indices: &[usize],
-    axis: usize,
-    cut: f64,
-) -> (Vec<usize>, Vec<usize>, Vec<Vec3>, Vec<Vec3>) {
-    let mut l_tris = Vec::new();
-    let mut r_tris = Vec::new();
-    let mut l_pts = Vec::new();
-    let mut r_pts = Vec::new();
-
-    for &ti in tri_indices {
-        let t = mesh.tris[ti];
-        let v = [mesh.verts[t[0]], mesh.verts[t[1]], mesh.verts[t[2]]];
-        let d = [v[0].get(axis) - cut, v[1].get(axis) - cut, v[2].get(axis) - cut];
-        let c_val = (d[0] + d[1] + d[2]) / 3.0;
-        if c_val <= 0.0 {
-            l_tris.push(ti);
-        } else {
-            r_tris.push(ti);
+fn extract_horizon(faces: &[[usize; 3]], visible: &[bool]) -> Vec<(usize, usize)> {
+    // Since convex hulls are capped at <=256 verts (typically <=32 verts / <=60 faces),
+    // flat linear scans stay completely in L1 cache and avoid HashMap/HashSet allocation churn.
+    let mut vis_edges: Vec<(usize, usize)> = Vec::with_capacity(faces.len() * 3);
+    for (fi, &f) in faces.iter().enumerate() {
+        if visible[fi] {
+            vis_edges.push((f[0], f[1]));
+            vis_edges.push((f[1], f[2]));
+            vis_edges.push((f[2], f[0]));
         }
+    }
+    let mut horizon = Vec::with_capacity(vis_edges.len());
+    for &(u, v) in &vis_edges {
+        if !vis_edges.contains(&(v, u)) {
+            horizon.push((u, v));
+        }
+    }
+    horizon
+}
 
-        // Exact triangle-plane clipping for tight sub-hull point clouds
+/// Verify that directed `horizon` edges form a single simple closed cycle (every vertex has
+/// out-degree 1, in-degree 1, and one connected component of length >= 3).
+fn is_simple_cycle(horizon: &[(usize, usize)]) -> bool {
+    let n = horizon.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let (u, v) = horizon[i];
+        if u == v {
+            return false;
+        }
+        for j in (i + 1)..n {
+            if horizon[j].0 == u || horizon[j].1 == v {
+                return false;
+            }
+        }
+    }
+    let start = horizon[0].0;
+    let mut cur = start;
+    let mut steps = 0usize;
+    while let Some(&(_, nxt)) = horizon.iter().find(|&&(u, _)| u == cur) {
+        cur = nxt;
+        steps += 1;
+        if cur == start {
+            return steps == n;
+        }
+        if steps > n {
+            return false;
+        }
+    }
+    false
+}
+
+/// Verify that every stitched horizon triangle `[u, v, p_idx]` is non-degenerate, faces outward
+/// from `inner_c`, and forms a strictly convex dihedral (with `strict_margin`) with every
+/// surviving adjacent face AND all surviving hull vertices.
+fn new_faces_valid(
+    pts: &[Vec3],
+    horizon: &[(usize, usize)],
+    p_idx: usize,
+    inner_c: Vec3,
+    faces: &[[usize; 3]],
+    visible: &[bool],
+    planes: &[(Vec3, f64)],
+    strict_margin: f64,
+) -> bool {
+    let mut hull_verts: Vec<usize> = Vec::with_capacity(32);
+    for (fi, &f) in faces.iter().enumerate() {
+        if !visible[fi] {
+            for &x in &f {
+                if !hull_verts.contains(&x) {
+                    hull_verts.push(x);
+                }
+            }
+        }
+    }
+    let p = pts[p_idx];
+    for &(u, v) in horizon {
+        let a = pts[u];
+        let b = pts[v];
+        let cr = (b - a).cross(p - a);
+        let len = cr.len();
+        let max_e = (b - a).len().max((p - a).len()).max((p - b).len()).max(1e-9);
+        // Reject razor-thin sliver triangles whose normal could tilt under f32 GLB quantization
+        if len < 1e-9 || (len / max_e) < strict_margin * 25.0 {
+            return false;
+        }
+        let n = cr / len;
+        let d = n.dot(a);
+        if d - n.dot(inner_c) <= strict_margin {
+            return false;
+        }
+        // Find adjacent non-visible face containing directed edge (v, u)
+        let mut adj_opt = None;
+        for (fi, &f) in faces.iter().enumerate() {
+            if visible[fi] {
+                continue;
+            }
+            if f[0] == v && f[1] == u {
+                adj_opt = Some((fi, f[2]));
+                break;
+            } else if f[1] == v && f[2] == u {
+                adj_opt = Some((fi, f[0]));
+                break;
+            } else if f[2] == v && f[0] == u {
+                adj_opt = Some((fi, f[1]));
+                break;
+            }
+        }
+        let Some((adj_fi, w)) = adj_opt else {
+            return false;
+        };
+        // Both sides of the horizon edge must form a strictly convex dihedral (immune to f32 rounding)
+        if n.dot(pts[w]) - d > -strict_margin {
+            return false;
+        }
+        let (n_adj, d_adj) = planes[adj_fi];
+        if n_adj.dot(p) - d_adj > -strict_margin {
+            return false;
+        }
+        // Global convexity check: no surviving hull vertex (including adjacent horizon vertices!)
+        // may lie outside the new plane, guaranteeing convex cone-to-cone dihedrals around `p_idx`.
+        for &hv in &hull_verts {
+            if hv != u && hv != v && n.dot(pts[hv]) - d > 1e-9 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Build candidate split normals for a partition: world X/Y/Z plus deduplicated PCA principal axes.
+pub fn candidate_axes(pts: &[Vec3]) -> Vec<(Vec3, bool)> {
+    let mut axes: Vec<(Vec3, bool)> = vec![
+        (Vec3::new(1.0, 0.0, 0.0), false),
+        (Vec3::new(0.0, 1.0, 0.0), false),
+        (Vec3::new(0.0, 0.0, 1.0), false),
+    ];
+    for pa in pca_axes(pts) {
+        if !axes.iter().any(|(a, _)| a.dot(pa).abs() > 0.97) {
+            axes.push((pa, true));
+        }
+    }
+    axes
+}
+
+/// Exact Sutherland-Hodgman clipping of a 3D triangle against an arbitrary plane `p.dot(normal) = cut`.
+/// Appends exact clipped sub-triangles to `left_tris` (`<= 0`) and `right_tris` (`>= 0`) and
+/// collects all clipped vertices for tight child hulls with zero bleed-back across parent splits!
+pub fn split_tris_by_plane(
+    tris: &[[Vec3; 3]],
+    normal: Vec3,
+    cut: f64,
+) -> (Vec<[Vec3; 3]>, Vec<[Vec3; 3]>, Vec<Vec3>, Vec<Vec3>) {
+    let mut l_tris = Vec::with_capacity(tris.len());
+    let mut r_tris = Vec::with_capacity(tris.len());
+    let mut l_pts = Vec::with_capacity(tris.len() * 2);
+    let mut r_pts = Vec::with_capacity(tris.len() * 2);
+
+    let mut l_poly = [Vec3::ZERO; 4];
+    let mut r_poly = [Vec3::ZERO; 4];
+
+    for &v in tris {
+        let d = [v[0].dot(normal) - cut, v[1].dot(normal) - cut, v[2].dot(normal) - cut];
+        let mut lc = 0usize;
+        let mut rc = 0usize;
+
         for k in 0..3 {
             let a = v[k];
             let b = v[(k + 1) % 3];
             let da = d[k];
             let db = d[(k + 1) % 3];
-            if da <= 0.0 { l_pts.push(a); }
-            if da >= 0.0 { r_pts.push(a); }
-            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
-                let t_lerp = da / (da - db);
-                let mid = a + (b - a) * t_lerp;
-                l_pts.push(mid);
-                r_pts.push(mid);
+            if da <= 0.0 && lc < 4 {
+                l_poly[lc] = a;
+                lc += 1;
             }
+            if da >= 0.0 && rc < 4 {
+                r_poly[rc] = a;
+                rc += 1;
+            }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                let t = da / (da - db);
+                let mid = a + (b - a) * t;
+                if lc < 4 {
+                    l_poly[lc] = mid;
+                    lc += 1;
+                }
+                if rc < 4 {
+                    r_poly[rc] = mid;
+                    rc += 1;
+                }
+            }
+        }
+
+        if lc == 3 {
+            l_tris.push([l_poly[0], l_poly[1], l_poly[2]]);
+            l_pts.extend_from_slice(&l_poly[..3]);
+        } else if lc == 4 {
+            l_tris.push([l_poly[0], l_poly[1], l_poly[2]]);
+            l_tris.push([l_poly[0], l_poly[2], l_poly[3]]);
+            l_pts.extend_from_slice(&l_poly[..4]);
+        }
+
+        if rc == 3 {
+            r_tris.push([r_poly[0], r_poly[1], r_poly[2]]);
+            r_pts.extend_from_slice(&r_poly[..3]);
+        } else if rc == 4 {
+            r_tris.push([r_poly[0], r_poly[1], r_poly[2]]);
+            r_tris.push([r_poly[0], r_poly[2], r_poly[3]]);
+            r_pts.extend_from_slice(&r_poly[..4]);
         }
     }
 
@@ -257,8 +474,8 @@ fn split_by_plane(
 }
 
 /// CoACD / V-HACD-style recursive concavity-guided convex collision hull decomposition.
-/// Greedily splits the most concave partition along the cut plane that maximizes convex hull
-/// volume reduction until `hulls <= max_hulls` and `concavity <= max_concavity`.
+/// Probes both world axes and PCA principal axes on exact clipped child geometry so arbitrarily
+/// rotated concave meshes split tightly with zero vertex bleed-back across parent cut planes.
 pub fn decompose_convex_hulls(
     mesh: &Mesh,
     max_hulls: usize,
@@ -278,12 +495,16 @@ pub fn decompose_convex_hulls(
     }
 
     struct Part {
-        tri_indices: Vec<usize>,
-        _pts: Vec<Vec3>,
+        clipped_tris: Vec<[Vec3; 3]>,
+        pts: Vec<Vec3>,
         hull: ConvexHull,
     }
 
-    let all_tris: Vec<usize> = (0..mesh.tris.len()).collect();
+    let root_tris: Vec<[Vec3; 3]> = mesh
+        .tris
+        .iter()
+        .map(|&t| [mesh.verts[t[0]], mesh.verts[t[1]], mesh.verts[t[2]]])
+        .collect();
     let Some(root_hull) = compute_convex_hull(&mesh.verts, max_verts_per_hull, "UCX_01") else {
         return HullReport {
             hulls: Vec::new(),
@@ -295,13 +516,21 @@ pub fn decompose_convex_hulls(
     };
 
     let mut parts: Vec<Part> = vec![Part {
-        tri_indices: all_tris,
-        _pts: mesh.verts.clone(),
+        clipped_tris: root_tris,
+        pts: mesh.verts.clone(),
         hull: root_hull,
     }];
 
-    // Greedy CoACD-style splitting loop: always pick the split across all current parts that
-    // achieves the largest reduction in total convex-hull excess volume!
+    // Track lowest-volume hull set seen so speculative multi-step cavity splits can NEVER worsen concavity
+    let mut best_vol: f64 = parts.iter().map(|p| p.hull.volume).sum();
+    let mut best_hulls: Vec<ConvexHull> = parts.iter().map(|p| p.hull.clone()).collect();
+
+    // Non-myopic MCTS-distilled `int8` policy-guided splitting loop:
+    // 1) Score all candidate (part, axis, frac) planes in microseconds using the 1.2KB `int8` MLP.
+    // 2) Run exact Sutherland-Hodgman clip + Quickhull ONLY on the Top-K policy-ranked planes!
+    // 3) If greedy 1-step gain stalls on a hollow cavity (e.g. open-top enclosure/mug), allow
+    //    the policy's highest-ranked wall-peeling split so subsequent steps unlock the cavity,
+    //    keeping `best_hulls` as an atomic safety rollback if no downstream volume drop occurs.
     while parts.len() < max_hulls {
         let total_hv: f64 = parts.iter().map(|p| p.hull.volume).sum();
         let cur_concavity = if total_hv > 1e-9 && mesh_vol > 1e-9 {
@@ -312,70 +541,141 @@ pub fn decompose_convex_hulls(
         if cur_concavity <= max_concavity {
             break;
         }
+        let rem_budget_frac = (max_hulls - parts.len()) as f64 / max_hulls as f64;
 
-        let mut best_gain = 1e-5 * total_hv;
-        let mut best_choice: Option<(usize, Part, Part)> = None;
+        struct ScoredCand {
+            pi: usize,
+            axis: Vec3,
+            cut: f64,
+            score: f64,
+        }
 
+        let mut cands: Vec<ScoredCand> = Vec::with_capacity(parts.len() * 42);
         for (pi, part) in parts.iter().enumerate() {
-            if part.tri_indices.len() < 8 {
+            if part.clipped_tris.len() < 8 {
                 continue;
             }
-            let bb = part.hull.aabb;
-            let sz = bb.size();
-            for axis in 0..3 {
-                let span = sz.get(axis);
-                if span < 1e-4 {
-                    continue;
+            let axes = candidate_axes(&part.pts);
+            let part_vol = part.hull.volume.max(1e-9);
+            let part_vol_share = part_vol / total_hv.max(1e-9);
+
+            let mut spans: Vec<(Vec3, bool, f64, f64)> = Vec::with_capacity(axes.len());
+            let mut max_span = 1e-4_f64;
+            for &(axis, is_pca) in &axes {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for &p in &part.hull.verts {
+                    let proj = p.dot(axis);
+                    lo = lo.min(proj);
+                    hi = hi.max(proj);
                 }
-                let lo = bb.min.get(axis);
-                // Probe 7 candidate split positions along this axis
-                for &frac in &[0.15, 0.25, 0.375, 0.50, 0.625, 0.75, 0.85] {
+                let span = hi - lo;
+                if span >= 1e-4 {
+                    max_span = max_span.max(span);
+                    spans.push((axis, is_pca, lo, span));
+                }
+            }
+
+            for &(axis, is_pca, lo, span) in &spans {
+                for &frac in &SPLIT_FRACS {
                     let cut = lo + span * frac;
-                    let (lt, rt, lp, rp) = split_by_plane(mesh, &part.tri_indices, axis, cut);
-                    if lt.len() < 4 || rt.len() < 4 || lp.len() < 4 || rp.len() < 4 {
-                        continue;
-                    }
-                    let Some(lh) = compute_convex_hull(&lp, max_verts_per_hull, "tmp_l") else { continue };
-                    let Some(rh) = compute_convex_hull(&rp, max_verts_per_hull, "tmp_r") else { continue };
-                    let gain = part.hull.volume - (lh.volume + rh.volume);
-                    if gain > best_gain {
-                        best_gain = gain;
-                        best_choice = Some((
-                            pi,
-                            Part { tri_indices: lt, _pts: lp, hull: lh },
-                            Part { tri_indices: rt, _pts: rp, hull: rh },
-                        ));
-                    }
+                    let feat = extract_plane_features(
+                        &part.clipped_tris,
+                        axis,
+                        is_pca,
+                        frac,
+                        lo,
+                        span,
+                        max_span,
+                        part_vol,
+                        part_vol_share,
+                        cur_concavity,
+                        rem_budget_frac,
+                    );
+                    let score = score_plane(&feat);
+                    cands.push(ScoredCand { pi, axis, cut, score });
                 }
             }
         }
 
-        if let Some((pi, left, right)) = best_choice {
+        if cands.is_empty() {
+            break;
+        }
+        cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Evaluate exact clip + Quickhull only on top-K policy-ranked planes (6x-25x fewer Quickhulls!)
+        let eval_k = if parts.len() == 1 { 8 } else { 6 };
+        let mut best_gain = 1e-4 * total_hv;
+        let mut best_choice: Option<(usize, Part, Part)> = None;
+        let mut best_lookahead_score = -1.0_f64;
+        let mut best_lookahead: Option<(usize, Part, Part)> = None;
+
+        for cand in cands.into_iter().take(eval_k) {
+            let part = &parts[cand.pi];
+            let (lt, rt, lp, rp) = split_tris_by_plane(&part.clipped_tris, cand.axis, cand.cut);
+            if lt.len() < 4 || rt.len() < 4 || lp.len() < 4 || rp.len() < 4 {
+                continue;
+            }
+            let Some(lh) = compute_convex_hull(&lp, max_verts_per_hull, "tmp_l") else { continue };
+            let Some(rh) = compute_convex_hull(&rp, max_verts_per_hull, "tmp_r") else { continue };
+            let min_child_vol = part.hull.volume * 2e-3;
+            if lh.volume < min_child_vol || rh.volume < min_child_vol {
+                continue;
+            }
+            let gain = part.hull.volume - (lh.volume + rh.volume);
+            if gain > best_gain {
+                best_gain = gain;
+                best_choice = Some((
+                    cand.pi,
+                    Part { clipped_tris: lt, pts: lp, hull: lh },
+                    Part { clipped_tris: rt, pts: rp, hull: rh },
+                ));
+            } else if best_choice.is_none()
+                && cur_concavity > max_concavity
+                && parts.len() + 2 <= max_hulls
+                && lh.volume + rh.volume <= part.hull.volume * 1.005
+                && cand.score > best_lookahead_score
+            {
+                best_lookahead_score = cand.score;
+                best_lookahead = Some((
+                    cand.pi,
+                    Part { clipped_tris: lt, pts: lp, hull: lh },
+                    Part { clipped_tris: rt, pts: rp, hull: rh },
+                ));
+            }
+        }
+
+        if let Some((pi, left, right)) = best_choice.or(best_lookahead) {
             parts.swap_remove(pi);
             parts.push(left);
             parts.push(right);
+            let new_hv: f64 = parts.iter().map(|p| p.hull.volume).sum();
+            if new_hv < best_vol - 1e-6 * best_vol {
+                best_vol = new_hv;
+                best_hulls = parts.iter().map(|p| p.hull.clone()).collect();
+            }
         } else {
             break;
         }
     }
 
-    // Sort hulls deterministically by centroid and name `UCX_<name>_01..`
-    parts.sort_by(|a, b| {
-        let ca = a.hull.aabb.center();
-        let cb = b.hull.aabb.center();
+    // Sort best hulls deterministically by centroid and name `UCX_<name>_01..`
+    best_hulls.sort_by(|a, b| {
+        let ca = a.aabb.center();
+        let cb = b.aabb.center();
         ca.x.partial_cmp(&cb.x)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| ca.z.partial_cmp(&cb.z).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let mut hulls = Vec::with_capacity(parts.len());
+    let mut hulls = Vec::with_capacity(best_hulls.len());
     let mut total_hull_volume = 0.0;
     let mut max_v = 0usize;
-    for (idx, mut part) in parts.into_iter().enumerate() {
-        part.hull.name = format!("UCX_{}_{:02}", mesh.name, idx + 1);
-        total_hull_volume += part.hull.volume;
-        max_v = max_v.max(part.hull.verts.len());
-        hulls.push(part.hull);
+    for (idx, mut h) in best_hulls.into_iter().enumerate() {
+        h.name = format!("UCX_{}_{:02}", mesh.name, idx + 1);
+        total_hull_volume += h.volume;
+        max_v = max_v.max(h.verts.len());
+        hulls.push(h);
     }
 
     let concavity_ratio = if total_hull_volume > 1e-9 && mesh_vol > 1e-9 {

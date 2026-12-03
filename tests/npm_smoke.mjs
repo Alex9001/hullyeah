@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { evalPipe, exportAsset, getHullyeah } from "../lib/index.mjs";
 
 const script = `
 statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip=0.2, scale=100)
   | weld(eps=1e-4)
+  | repair_non_manifold()
   | keep_largest(1)
   | fix_normals()
   | fill_holes(max_edges=64)
+  | rotate(x=0, y=0, z=15)
   | normalize(height=1.8, center=true, ground=true)
   | decimate(tris=300)
   | lod(0.5, 0.25)
@@ -24,7 +29,7 @@ assert mean_ao >= 0.20
 `;
 
 const engine = await getHullyeah();
-assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.2"));
+assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.3"));
 assert.ok(engine.spec(true).includes("root"));
 
 const res = await evalPipe(script, { strict: true });
@@ -34,6 +39,7 @@ assert.ok(res.text.includes("bake:"));
 
 const glbBytes = await exportAsset(script, "glb");
 assert.equal(new TextDecoder().decode(glbBytes.slice(0, 4)), "glTF");
+assert.ok(new TextDecoder().decode(glbBytes).includes("_LOD1"), "WASM GLB must include LOD1");
 
 const normalBytes = await exportAsset(script, "normal_png");
 assert.deepEqual([...normalBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
@@ -42,7 +48,9 @@ const aoBytes = await exportAsset(script, "ao_png");
 assert.deepEqual([...aoBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 
 const usdaBytes = await exportAsset(script, "usda");
-assert.ok(new TextDecoder().decode(usdaBytes).includes("PhysicsMeshCollisionAPI"));
+const usdaText = new TextDecoder().decode(usdaBytes);
+assert.ok(usdaText.includes("PhysicsMeshCollisionAPI"));
+assert.ok(usdaText.includes('def Mesh "LOD1"'));
 
 const tscnBytes = await exportAsset(script, "tscn");
 assert.ok(new TextDecoder().decode(tscnBytes).includes("ConvexPolygonShape3D"));
@@ -52,15 +60,72 @@ assert.ok(new TextDecoder().decode(svgBytes).startsWith("<svg"));
 
 const pngBytes = await exportAsset(script, "png");
 assert.deepEqual([...pngBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+assert.ok(pngBytes.length < 300_000, `Compressed studio PNG expected <300KB, got ${pngBytes.length}B`);
 
-// Test WASM binary GLB ingestion round-trip!
+// Test WASM binary GLB ingestion round-trip & O(1) tx checkpoint/rollback/undo!
 const s = engine.createSession();
 const loaded = s.loadMesh("reloaded", "glb", glbBytes);
 assert.equal(loaded.ok, true, `WASM loadMesh(.glb) failed: ${loaded.text}`);
+assert.equal(s.tx("checkpoint", "snap1").ok, true);
+const rDec = s.eval("| decimate(tris=80)", { strict: true });
+assert.equal(rDec.ok, true);
+assert.equal(s.tx("rollback", "snap1").ok, true);
+assert.equal(s.tx("undo").ok, true);
+assert.equal(s.tx("reset").ok, true);
 s.free();
 
-// Verify strict rollback on impossible contract
+// Verify strict rollback on impossible contract still returns candidate diagnostics
 const bad = await evalPipe(`${script}\nassert tris <= 10\n`, { strict: true });
 assert.equal(bad.ok, false, "WASM strict mode must reject failed contract");
+assert.ok(bad.text.includes("ROLLBACK") && bad.text.includes("WT=ok"), `Rollback should include candidate diagnostics:\n${bad.text}`);
 
-console.log(`PASS: hullyeah-3d WASM smoke suite (.glb=${glbBytes.length}B, .usda=${usdaBytes.length}B, .tscn=${tscnBytes.length}B, .svg=${svgBytes.length}B, .png=${pngBytes.length}B)`);
+// MCP JSON-RPC protocol parity test across WASM MCP (and native MCP when release binary exists)
+function runMcpScript(cmd, args) {
+  const msgs = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "eval", arguments: { code: 'a = scan_fixture("rock", subdiv=4) | weld() | fix_normals() | normalize(height=1.0)\nassert watertight', strict: true } },
+    },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "t1" } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "eval", arguments: { code: "| decimate(tris=60)", strict: true } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "tx", arguments: { action: "rollback", tag: "t1" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "inspect", arguments: {} } },
+  ];
+  const proc = spawnSync(cmd, args, {
+    input: msgs.map((m) => JSON.stringify(m)).join("\n") + "\n",
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  assert.equal(proc.status, 0, `${cmd} failed: ${proc.stderr}`);
+  return proc.stdout.trim().split("\n").map((l) => JSON.parse(l));
+}
+
+const wasmMcpRes = runMcpScript(process.execPath, [resolve("bin/hullyeah-mcp.mjs")]);
+const wasmTools = wasmMcpRes[1].result.tools.map((t) => t.name);
+assert.deepEqual(wasmTools, ["eval", "inspect", "tx", "export"], "WASM MCP must expose all 4 tools");
+assert.equal(wasmMcpRes[2].result.isError, false);
+assert.equal(wasmMcpRes[3].result.isError, false);
+assert.equal(wasmMcpRes[5].result.isError, false);
+assert.ok(wasmMcpRes[6].result.content[0].text.includes("WT=ok"));
+
+const nativeMcpBin = resolve("target/release/hullyeah-mcp");
+let parityNote = "wasm-mcp verified";
+if (existsSync(nativeMcpBin)) {
+  const natRes = runMcpScript(nativeMcpBin, []);
+  const natTools = natRes[1].result.tools.map((t) => t.name);
+  assert.deepEqual(natTools, wasmTools, "Native and WASM MCP tool lists must match identically");
+  assert.deepEqual(
+    natRes[1].result.tools.map((t) => Object.keys(t.inputSchema.properties || {}).sort()),
+    wasmMcpRes[1].result.tools.map((t) => Object.keys(t.inputSchema.properties || {}).sort()),
+    "Native and WASM MCP tool argument schemas must match identically"
+  );
+  parityNote = "native + wasm MCP 100% parity verified";
+}
+
+console.log(
+  `PASS: hullyeah-3d v0.3 WASM + MCP suite (.glb=${glbBytes.length}B, .usda=${usdaBytes.length}B, .tscn=${tscnBytes.length}B, .svg=${svgBytes.length}B, .png=${pngBytes.length}B, ${parityNote})`
+);

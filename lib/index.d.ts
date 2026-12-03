@@ -3,13 +3,15 @@ export interface EvalResult {
   text: string;
 }
 
-export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "svg" | "png" | "normal_png" | "ao_png";
+export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "svg" | "png" | "normal_png" | "ao_png" | "albedo_png";
+export type TxAction = "checkpoint" | "rollback" | "undo" | "reset";
 
 export interface HullyeahSession {
   id: number;
   loadMesh(name: string, ext: "glb" | "obj" | "stl", bytes: Uint8Array): EvalResult;
   eval(code: string, opts?: { strict?: boolean }): EvalResult;
   inspect(): string;
+  tx(action: TxAction, tag?: string): EvalResult;
   exportBytes(format: ExportFormat, opts?: { includeHulls?: boolean }): Uint8Array;
   free(): void;
 }

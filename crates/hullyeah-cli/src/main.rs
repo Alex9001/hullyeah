@@ -3,8 +3,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::process;
 use hullyeah_core::io::{
-    export_ao_png, export_glb, export_godot_tscn, export_normal_png, export_obj,
-    export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
+    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_normal_png,
+    export_obj, export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
 };
 use hullyeah_lang::{gbnf_grammar, spec_text, Session};
 
@@ -54,6 +54,7 @@ fn main() {
             let mut out_svg: Option<String> = None;
             let mut out_normal: Option<String> = None;
             let mut out_ao: Option<String> = None;
+            let mut out_albedo: Option<String> = None;
             let mut ue_cm = false;
             let mut include_hulls = true;
             let mut script_path: Option<String> = None;
@@ -74,6 +75,7 @@ fn main() {
                     "--draw" | "--svg" => { i += 1; out_svg = args.get(i).cloned(); }
                     "--normal-map" => { i += 1; out_normal = args.get(i).cloned(); }
                     "--ao-map" => { i += 1; out_ao = args.get(i).cloned(); }
+                    "--albedo-map" => { i += 1; out_albedo = args.get(i).cloned(); }
                     other if !other.starts_with('-') => script_path = Some(other.to_string()),
                     other => {
                         eprintln!("unknown flag: {other}");
@@ -138,6 +140,12 @@ fn main() {
                     Err(e) => { eprintln!("ao map export failed: {e}"); process::exit(1); }
                 }
             }
+            if let Some(p) = out_albedo {
+                match export_albedo_png(&session.asset) {
+                    Ok(b) => fs::write(&p, b).expect("write albedo map"),
+                    Err(e) => { eprintln!("albedo map export failed: {e}"); process::exit(1); }
+                }
+            }
         }
         other => {
             eprintln!("unknown subcommand '{other}'");
@@ -166,6 +174,6 @@ EXPORTS:
   --render / --png <file.png>  Export zero-GPU 4-view studio PNG (Mesh|Hulls|Front|UV)
   --normal-map <file.png>      Export baked glTF tangent-space normal map PNG
   --ao-map <file.png>          Export baked Fast-SDF-AO / raytraced AO map PNG
-"#
+  --albedo-map <file.png>      Export baked albedo/color transfer PNG"#
     );
 }

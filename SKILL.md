@@ -19,9 +19,9 @@ Zero-dependency pure-Rust/WASM headless mesh pipeline (`eval`, `inspect`, `tx`, 
 }
 ```
 
-## `Hullyeah-Pipe` v0.2 Quick Reference (Z-up meters; Y-up auto-converted on `.glb`/`.tscn`)
-- **Sources:** `load("mesh.glb" | ".obj" | ".stl")` · `scan_fixture("statue"|"arch"|"chair"|"rock"|"crate", subdiv=, noise=, holes=, floaters=, flip=, scale=)`
-- **Repair:** `| weld(eps=1e-4)` · `| keep_largest(1)` · `| prune_small(min_ratio=0.01)` · `| fix_normals()` · `| fill_holes(max_edges=64)` · `| normalize(height=1.8, center=true, ground=true)`
-- **Optimize & Bake:** `| remesh(tris=800, iters=3)` (Botsch-Kobbelt isotropic) · `| decimate(tris=1000)` (Garland-Heckbert QEM) · `| lod(0.5, 0.25)` · `| uv_pack(angle=45, margin=0.01)` (OBB + MaxRects BSSF) · `| bake_maps(res=256, samples=16, ao="sdf")` (high→low tangent Normal + Fast-SDF-AO embedded in `.glb`)
-- **Collision:** `| decompose(max_hulls=8, concavity=0.08, max_verts=32)` (CoACD-style recursive convex hull decomposition)
+## `Hullyeah-Pipe` v0.3 Quick Reference (Z-up meters; Y-up auto-converted on `.glb`/`.tscn`)
+- **Sources:** `load("mesh.glb" | ".obj" | ".stl")` (preserves glTF node transforms, UVs, colors & PNG albedo) · `scan_fixture("statue"|"arch"|"chair"|"rock"|"crate", subdiv=, noise=, holes=, floaters=, flip=, scale=)`
+- **Repair & Orient:** `| weld(eps=1e-4)` · `| repair_non_manifold()` · `| keep_largest(1)` · `| prune_small(min_ratio=0.01)` · `| fix_normals()` · `| fill_holes(max_edges=64)` · `| rotate(x=, y=, z=)` · `| reorient(up="y")` · `| normalize(height=1.8, center=true, ground=true)`
+- **Optimize & Bake:** `| remesh(tris=800, iters=3)` (crease-preserving Botsch-Kobbelt) · `| decimate(tris=1000)` (Garland-Heckbert QEM) · `| lod(0.5, 0.25)` (exported in `.glb`/`.usda`) · `| uv_pack(angle=45, margin=0.01)` (ARAP-relaxed OBB + MaxRects BSSF) · `| bake_maps(res=256, samples=16, ao="sdf")` (high→low tangent Normal + Fast-SDF-AO + Albedo transfer embedded in `.glb`)
+- **Collision:** `| decompose(max_hulls=8, concavity=0.08, max_verts=32)` (PCA + axis CoACD-style recursive convex hull decomposition)
 - **Strict Contracts (standalone or piped `| assert(...)`):** `assert watertight`, `assert grounded`, `assert components == 1`, `assert tris <= N`, `assert hulls <= K`, `assert concavity <= R`, `assert uv_coverage >= R`, `assert texel_cv <= R`, `assert mean_ao >= R`

@@ -1,13 +1,66 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use crate::math::{Aabb, Vec2, Vec3};
+
+#[derive(Debug, Clone)]
+pub struct Texture2D {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed row-major RGBA8 pixels (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+impl Texture2D {
+    /// Bilinearly sample texture at glTF UV `(u, v)` (`u` left->right, `v` top->bottom in `[0,1]`).
+    pub fn sample_bilinear(&self, u: f64, v: f64) -> [f64; 4] {
+        if self.width == 0 || self.height == 0 || self.rgba.len() < (self.width * self.height * 4) as usize {
+            return [0.74, 0.78, 0.84, 1.0];
+        }
+        let u = u.rem_euclid(1.0);
+        let v = v.rem_euclid(1.0);
+        let fx = u * (self.width as f64 - 1.0).max(0.0);
+        let fy = v * (self.height as f64 - 1.0).max(0.0);
+        let x0 = (fx.floor() as u32).min(self.width - 1);
+        let y0 = (fy.floor() as u32).min(self.height - 1);
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+
+        let px = |x: u32, y: u32| -> [f64; 4] {
+            let o = ((y * self.width + x) * 4) as usize;
+            [
+                self.rgba[o] as f64 / 255.0,
+                self.rgba[o + 1] as f64 / 255.0,
+                self.rgba[o + 2] as f64 / 255.0,
+                self.rgba[o + 3] as f64 / 255.0,
+            ]
+        };
+        let c00 = px(x0, y0);
+        let c10 = px(x1, y0);
+        let c01 = px(x0, y1);
+        let c11 = px(x1, y1);
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let top = c00[k] + (c10[k] - c00[k]) * tx;
+            let bot = c01[k] + (c11[k] - c01[k]) * tx;
+            out[k] = top + (bot - top) * ty;
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Mesh {
     pub name: String,
     pub verts: Vec<Vec3>,
     pub tris: Vec<[usize; 3]>,
-    /// Optional per-triangle corner UVs `[u0, u1, u2]` in `[0, 1]^2`.
+    /// Optional per-triangle corner UVs `[u0, u1, u2]` in `[0, 1]^2` (OBJ bottom-up V).
     pub uvs: Vec<[Vec2; 3]>,
+    /// Optional per-vertex linear/sRGB RGBA colors (from glTF `COLOR_0`).
+    pub colors: Vec<[f32; 4]>,
+    /// Optional embedded baseColor/albedo texture loaded from `.glb`.
+    pub albedo_tex: Option<Arc<Texture2D>>,
 }
 
 impl Default for Mesh {
@@ -23,7 +76,13 @@ impl Mesh {
             verts: Vec::new(),
             tris: Vec::new(),
             uvs: Vec::new(),
+            colors: Vec::new(),
+            albedo_tex: None,
         }
+    }
+
+    pub fn has_colors(&self) -> bool {
+        !self.verts.is_empty() && self.colors.len() == self.verts.len()
     }
 
     pub fn aabb(&self) -> Aabb {
@@ -76,7 +135,7 @@ impl Mesh {
         let mut degenerate_tris = 0usize;
 
         for (ti, &t) in self.tris.iter().enumerate() {
-            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] || self.tri_area(t) < 1e-10 {
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] || self.tri_area(t) < 1e-14 {
                 degenerate_tris += 1;
             }
             let es = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])];
@@ -233,16 +292,17 @@ pub struct BakeReport {
     pub mean_normal_delta_deg: f64,
     pub normal_png: Vec<u8>,
     pub ao_png: Vec<u8>,
+    pub albedo_png: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AssetState {
     pub mesh: Mesh,
-    pub high_mesh: Option<Mesh>,
-    pub lods: Vec<(String, Mesh)>,
-    pub hull_report: Option<HullReport>,
+    pub high_mesh: Option<Arc<Mesh>>,
+    pub lods: Arc<Vec<(String, Mesh)>>,
+    pub hull_report: Option<Arc<HullReport>>,
     pub uv_report: Option<UvReport>,
-    pub bake_report: Option<BakeReport>,
+    pub bake_report: Option<Arc<BakeReport>>,
 }
 
 impl Default for AssetState {
@@ -256,7 +316,7 @@ impl AssetState {
         Self {
             mesh: Mesh::new("asset"),
             high_mesh: None,
-            lods: Vec::new(),
+            lods: Arc::new(Vec::new()),
             hull_report: None,
             uv_report: None,
             bake_report: None,

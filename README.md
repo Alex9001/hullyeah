@@ -1,21 +1,23 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 458 KB native (241 KB WASM, 115.9 KB npm tarball) pure-Rust, zero-dependency headless 3D scan & GenAI mesh conditioner, QEM decimator, UV atlas packer, LOD generator, and convex collision hull decomposition engine built for AI agents — CLI, MCP server, and npm/WASM.**
+**A 540 KB native (~300 KB `wasm-opt` WASM) pure-Rust, zero-dependency headless 3D scan & GenAI mesh conditioner, isotropic remesher, QEM decimator, OBB+MaxRects UV atlas packer, Fast-SDF-AO + Normal Map PBR baker, LOD generator, and CoACD-style convex collision hull engine built for AI agents — CLI, MCP server, and npm/WASM.**
 
-Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry `.glb`, `.obj`, and `.stl` meshes into watertight, grounded, decimated, UV-packed, multi-hull collision-ready game assets in milliseconds.
+Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry `.glb`, `.obj`, and `.stl` meshes into watertight, grounded, remeshed/decimated, tightly UV-packed, normal+AO-baked, multi-hull collision-ready game assets in milliseconds.
 
 ---
 
 ## Measured Head-to-Head (`macOS arm64`)
 
-| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.1 (`--strict`)** | Delta |
+| Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.2 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **458 KB** CLI · **442 KB** MCP · **242 KB** WASM (`116 KB` `.tgz`) | **~2,130× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **540 KB** CLI · **523 KB** MCP · **~300 KB** WASM (`wasm-opt -Oz`) | **~1,800× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports) | Pure Rust |
-| **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **20 ms** wall (`14.3 ms` inner, *+ QEM + LODs + multi-hull + `.glb`/`.usda`/`.tscn`*) | **~77× faster** |
+| **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **20 ms** wall (`3.5–14 ms` inner, *+ QEM + LODs + multi-hull*) | **~77× faster** |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
-| **MCP Tool Schema Budget** | — | **490 `o200k` tokens** (native) · **407** (WASM) | Strictly `< 800` |
-| **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` | Verified |
+| **MCP Tool Schema Budget** | — | **562 `o200k` tokens** (native) · **478** (WASM) | Strictly `< 800` |
+| **UV Atlas Coverage (`v0.2` OBB + MaxRects BSSF)** | 61.7%–70.6% (C++ `xatlas`) | **58.1%** (`statue`, `texel_cv=0.04`) · **69.3%** (`arch`, `texel_cv=0.00`) | **+12–17 pp** vs v0.1 |
+| **CPU Normal + AO Bake (`Fast-SDF-AO` Hybrid)** | 141–549 ms (`Ray16`) · 479–1,720 ms (`Ray64`) | **41.4 ms** (`256²`) · **143.9 ms** (`512²`), `MAE=0.0121` vs `Ray64` | **3.4×–3.8×** vs `Ray16`, **11.6×–12.0×** vs `Ray64` |
+| **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + embedded glTF `normalTexture`/`occlusionTexture`/`TANGENT` | Verified |
 
 ### Phase-2 Blind LLM Ablation (`Hullyeah-Pipe` vs. Python `trimesh + xatlas + numpy + scipy`)
 
@@ -74,8 +76,10 @@ const pipeline = `
     | fix_normals()
     | fill_holes(max_edges=64)
     | normalize(height=2.3, center=true, ground=true)
+    | remesh(tris=500, iters=2)
     | decimate(tris=400)
     | uv_pack(angle=45, margin=0.01)
+    | bake_maps(res=256, samples=16, ao="sdf")
     | decompose(max_hulls=6, concavity=0.05, max_verts=32)
 
   assert watertight
@@ -84,14 +88,17 @@ const pipeline = `
   assert tris <= 420
   assert hulls <= 6
   assert concavity <= 0.15
-  assert uv_coverage >= 0.25
+  assert uv_coverage >= 0.45
+  assert texel_cv <= 0.25
 `;
 
 const diag = await evalPipe(pipeline, { strict: true });
-const glbBytes  = await exportAsset(pipeline, "glb");   // glTF 2.0 + UVs + UCX_* hulls
-const usdaBytes = await exportAsset(pipeline, "usda");  // OpenUSD + UsdPhysics.CollisionAPI
-const tscnBytes = await exportAsset(pipeline, "tscn");  // Godot 4 StaticBody3D + ConvexPolygonShape3D
-const pngBytes  = await exportAsset(pipeline, "png");   // Zero-GPU 4-view (Mesh | Hulls | Front | UV)
+const glbBytes    = await exportAsset(pipeline, "glb");        // glTF 2.0 + embedded Normal/AO PBR + TANGENT + UCX_* hulls
+const normalBytes = await exportAsset(pipeline, "normal_png"); // Baked tangent-space Normal Map PNG
+const aoBytes     = await exportAsset(pipeline, "ao_png");     // Baked Fast-SDF-AO Map PNG
+const usdaBytes   = await exportAsset(pipeline, "usda");       // OpenUSD + UsdPhysics.CollisionAPI
+const tscnBytes   = await exportAsset(pipeline, "tscn");       // Godot 4 StaticBody3D + ConvexPolygonShape3D
+const pngBytes    = await exportAsset(pipeline, "png");        // Zero-GPU 4-view (Mesh | Hulls | Front | UV)
 ```
 
 ---

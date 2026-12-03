@@ -1,0 +1,351 @@
+//! Pure-Rust binary AABB BVH over triangle meshes for closest-point projection & raycasting.
+
+use crate::math::{Aabb, Vec3};
+use crate::mesh::Mesh;
+
+#[derive(Clone, Copy)]
+struct BvhTri {
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    n0: Vec3,
+    n1: Vec3,
+    n2: Vec3,
+    centroid: Vec3,
+    aabb: Aabb,
+    tri_idx: usize,
+}
+
+struct BvhNode {
+    aabb: Aabb,
+    left: usize,
+    right: usize,
+    start: usize,
+    count: usize,
+}
+
+pub struct TriBvh {
+    tris: Vec<BvhTri>,
+    nodes: Vec<BvhNode>,
+}
+
+impl TriBvh {
+    pub fn build(mesh: &Mesh) -> Self {
+        let mut v_norms = vec![Vec3::ZERO; mesh.verts.len()];
+        for &t in &mesh.tris {
+            let n = (mesh.verts[t[1]] - mesh.verts[t[0]]).cross(mesh.verts[t[2]] - mesh.verts[t[0]]);
+            v_norms[t[0]] = v_norms[t[0]] + n;
+            v_norms[t[1]] = v_norms[t[1]] + n;
+            v_norms[t[2]] = v_norms[t[2]] + n;
+        }
+        for n in &mut v_norms {
+            *n = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
+        }
+
+        let mut tris = Vec::with_capacity(mesh.tris.len());
+        for (ti, &t) in mesh.tris.iter().enumerate() {
+            let v0 = mesh.verts[t[0]];
+            let v1 = mesh.verts[t[1]];
+            let v2 = mesh.verts[t[2]];
+            let mut bb = Aabb::empty();
+            bb.expand(v0);
+            bb.expand(v1);
+            bb.expand(v2);
+            tris.push(BvhTri {
+                v0,
+                v1,
+                v2,
+                n0: v_norms[t[0]],
+                n1: v_norms[t[1]],
+                n2: v_norms[t[2]],
+                centroid: (v0 + v1 + v2) * (1.0 / 3.0),
+                aabb: bb,
+                tri_idx: ti,
+            });
+        }
+
+        let mut nodes = Vec::with_capacity(tris.len().max(1) * 2);
+        if !tris.is_empty() {
+            let n = tris.len();
+            build_node(&mut tris, &mut nodes, 0, n);
+        }
+        Self { tris, nodes }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Exact closest point on the mesh: returns `(point, smooth_normal, tri_idx, dist_sq)`.
+    pub fn closest_point(&self, p: Vec3) -> Option<(Vec3, Vec3, usize, f64)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_d2 = f64::INFINITY;
+        let mut best_pt = p;
+        let mut best_n = Vec3::new(0.0, 0.0, 1.0);
+        let mut best_ti = 0usize;
+
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            let node = &self.nodes[ni];
+            if aabb_dist_sq(&node.aabb, p) >= best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.tris[node.start..node.start + node.count] {
+                    let (q, u, v, w) = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
+                    let d2 = (q - p).len_sq();
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_pt = q;
+                        let n = t.n0 * u + t.n1 * v + t.n2 * w;
+                        best_n = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
+                        best_ti = t.tri_idx;
+                    }
+                }
+            } else {
+                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
+                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                if d_l < d_r {
+                    if d_r < best_d2 && sp < 64 { stack[sp] = node.right; sp += 1; }
+                    if d_l < best_d2 && sp < 64 { stack[sp] = node.left; sp += 1; }
+                } else {
+                    if d_l < best_d2 && sp < 64 { stack[sp] = node.left; sp += 1; }
+                    if d_r < best_d2 && sp < 64 { stack[sp] = node.right; sp += 1; }
+                }
+            }
+        }
+
+        if best_d2.is_finite() {
+            Some((best_pt, best_n, best_ti, best_d2))
+        } else {
+            None
+        }
+    }
+
+    /// Closest ray-triangle intersection in `[t_min, t_max]`. Returns `(t, smooth_normal, tri_idx)`.
+    pub fn ray_hit(&self, orig: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Option<(f64, Vec3, usize)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv_dir = Vec3::new(
+            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { 1e12 },
+            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12 },
+            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
+        );
+        let mut best_t = t_max;
+        let mut best_hit: Option<(f64, Vec3, usize)> = None;
+
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if !ray_aabb(&node.aabb, orig, inv_dir, t_min, best_t) {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.tris[node.start..node.start + node.count] {
+                    if let Some((ht, u, v)) = ray_tri(orig, dir, t.v0, t.v1, t.v2, t_min, best_t) {
+                        best_t = ht;
+                        let w = 1.0 - u - v;
+                        let n = t.n0 * w + t.n1 * u + t.n2 * v;
+                        let nh = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
+                        best_hit = Some((ht, nh, t.tri_idx));
+                    }
+                }
+            } else {
+                if sp + 2 <= 64 {
+                    stack[sp] = node.left;
+                    stack[sp + 1] = node.right;
+                    sp += 2;
+                }
+            }
+        }
+        best_hit
+    }
+
+    /// Fast boolean occlusion ray test in `[t_min, t_max]` (exits on first hit).
+    pub fn any_hit(&self, orig: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_dir = Vec3::new(
+            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { 1e12 },
+            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12 },
+            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
+        );
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if !ray_aabb(&node.aabb, orig, inv_dir, t_min, t_max) {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.tris[node.start..node.start + node.count] {
+                    if ray_tri(orig, dir, t.v0, t.v1, t.v2, t_min, t_max).is_some() {
+                        return true;
+                    }
+                }
+            } else if sp + 2 <= 64 {
+                stack[sp] = node.left;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            }
+        }
+        false
+    }
+}
+
+fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> usize {
+    let mut bb = Aabb::empty();
+    let mut cbb = Aabb::empty();
+    for t in &tris[start..end] {
+        bb.expand(t.aabb.min);
+        bb.expand(t.aabb.max);
+        cbb.expand(t.centroid);
+    }
+    let idx = nodes.len();
+    let count = end - start;
+    if count <= 4 {
+        nodes.push(BvhNode { aabb: bb, left: 0, right: 0, start, count });
+        return idx;
+    }
+
+    let csize = cbb.size();
+    let axis = if csize.x >= csize.y && csize.x >= csize.z {
+        0
+    } else if csize.y >= csize.z {
+        1
+    } else {
+        2
+    };
+    let mid = start + count / 2;
+    tris[start..end].select_nth_unstable_by(count / 2, |a, b| {
+        let ka = match axis { 0 => a.centroid.x, 1 => a.centroid.y, _ => a.centroid.z };
+        let kb = match axis { 0 => b.centroid.x, 1 => b.centroid.y, _ => b.centroid.z };
+        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    nodes.push(BvhNode { aabb: bb, left: 0, right: 0, start: 0, count: 0 });
+    let left = build_node(tris, nodes, start, mid);
+    let right = build_node(tris, nodes, mid, end);
+    nodes[idx].left = left;
+    nodes[idx].right = right;
+    idx
+}
+
+#[inline]
+fn aabb_dist_sq(bb: &Aabb, p: Vec3) -> f64 {
+    let dx = (bb.min.x - p.x).max(0.0).max(p.x - bb.max.x);
+    let dy = (bb.min.y - p.y).max(0.0).max(p.y - bb.max.y);
+    let dz = (bb.min.z - p.z).max(0.0).max(p.z - bb.max.z);
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn ray_aabb(bb: &Aabb, orig: Vec3, inv: Vec3, mut tmin: f64, mut tmax: f64) -> bool {
+    let tx1 = (bb.min.x - orig.x) * inv.x;
+    let tx2 = (bb.max.x - orig.x) * inv.x;
+    tmin = tmin.max(tx1.min(tx2));
+    tmax = tmax.min(tx1.max(tx2));
+    let ty1 = (bb.min.y - orig.y) * inv.y;
+    let ty2 = (bb.max.y - orig.y) * inv.y;
+    tmin = tmin.max(ty1.min(ty2));
+    tmax = tmax.min(ty1.max(ty2));
+    let tz1 = (bb.min.z - orig.z) * inv.z;
+    let tz2 = (bb.max.z - orig.z) * inv.z;
+    tmin = tmin.max(tz1.min(tz2));
+    tmax = tmax.min(tz1.max(tz2));
+    tmax >= tmin
+}
+
+#[inline]
+fn ray_tri(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3, t_min: f64, t_max: f64) -> Option<(f64, f64, f64)> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = orig - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t >= t_min && t <= t_max {
+        Some((t, u, v))
+    } else {
+        None
+    }
+}
+
+/// Exact closest point on triangle `(a, b, c)` returning `(point, bary_a, bary_b, bary_c)`.
+fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64, f64, f64) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 1.0, 0.0, 0.0);
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 0.0, 1.0, 0.0);
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a + ab * v, 1.0 - v, v, 0.0);
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 0.0, 1.0);
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a + ac * w, 1.0 - w, 0.0, w);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, 0.0, 1.0 - w, w);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    (a + ab * v + ac * w, u, v, w)
+}

@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use hullyeah_core::io::{
-    export_glb, export_godot_tscn, export_obj, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_usda,
+    export_ao_png, export_glb, export_godot_tscn, export_normal_png, export_obj,
+    export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
 };
 use hullyeah_lang::Session;
 
-/// Compact 4-tool MCP schema strictly < 500 o200k tokens total.
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run transactional Hullyeah-Pipe v0.1 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Pipe ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | decompose(max_hulls=,concavity=,max_verts=). Asserts: assert watertight; assert grounded; assert components==1; assert tris<=N; assert hulls<=K; assert concavity<=R; assert uv_coverage>=R.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage, collision hulls) without mutating state.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export conditioned asset to .glb (with UCX_* hulls), .obj, .stl, OpenUSD .usda, Godot .tscn, UV .svg, or 4-view .png.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true}},"required":["path"]}}]}"#;
+/// Compact 4-tool MCP schema strictly < 600 o200k tokens total.
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run transactional Hullyeah-Pipe v0.2 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Pipe ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, collision hulls) without mutating state.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export conditioned asset to .glb (embedded baked PBR + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal_png/ao_png.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","normal","ao"]}},"required":["path"]}}]}"#;
 
 fn main() {
     let stdin = io::stdin();
@@ -26,7 +26,7 @@ fn main() {
 
         let resp = match method {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.1.0"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"hullyeah-mcp","version":"0.2.0"}}}}}}"#
             ),
             "tools/list" => format!(r#"{{"jsonrpc":"2.0","id":{id_str},"result":{TOOLS_LIST_JSON}}}"#),
             "tools/call" => {
@@ -97,9 +97,18 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
                 let n = s.len();
                 fs::write(path, s).map(|_| n).map_err(|e| e.to_string())
             } else if lower.ends_with(".png") {
-                let b = export_studio_png(&session.asset, 760, 560);
-                let n = b.len();
-                fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+                let map_kind = args.and_then(|a| a.get("map")).and_then(|v| v.as_str()).unwrap_or("studio");
+                let bytes_res = match map_kind {
+                    "normal" => export_normal_png(&session.asset),
+                    "ao" => export_ao_png(&session.asset),
+                    _ if lower.ends_with("_normal.png") || lower.ends_with("normal.png") => export_normal_png(&session.asset),
+                    _ if lower.ends_with("_ao.png") || lower.ends_with("ao.png") => export_ao_png(&session.asset),
+                    _ => Ok(export_studio_png(&session.asset, 760, 560)),
+                };
+                bytes_res.and_then(|b| {
+                    let n = b.len();
+                    fs::write(path, b).map(|_| n).map_err(|e| e.to_string())
+                })
             } else {
                 Err("unsupported extension (use .glb, .obj, .stl, .usda, .tscn, .svg, or .png)".into())
             };

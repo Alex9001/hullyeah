@@ -11,6 +11,7 @@ statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip
   | decimate(tris=300)
   | lod(0.5, 0.25)
   | uv_pack(angle=45, margin=0.01)
+  | bake_maps(res=128, samples=16, ao="sdf")
   | decompose(max_hulls=6, concavity=0.10, max_verts=32)
 
 assert watertight
@@ -18,19 +19,27 @@ assert grounded
 assert components == 1
 assert tris <= 320
 assert hulls <= 6
-assert uv_coverage >= 0.20
+assert uv_coverage >= 0.45
+assert mean_ao >= 0.20
 `;
 
 const engine = await getHullyeah();
-assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.1"));
+assert.ok(engine.spec(false).includes("Hullyeah-Pipe v0.2"));
 assert.ok(engine.spec(true).includes("root"));
 
 const res = await evalPipe(script, { strict: true });
 assert.equal(res.ok, true, `WASM eval failed:\n${res.text}`);
 assert.ok(res.text.includes("WT=ok"));
+assert.ok(res.text.includes("bake:"));
 
 const glbBytes = await exportAsset(script, "glb");
 assert.equal(new TextDecoder().decode(glbBytes.slice(0, 4)), "glTF");
+
+const normalBytes = await exportAsset(script, "normal_png");
+assert.deepEqual([...normalBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+
+const aoBytes = await exportAsset(script, "ao_png");
+assert.deepEqual([...aoBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 
 const usdaBytes = await exportAsset(script, "usda");
 assert.ok(new TextDecoder().decode(usdaBytes).includes("PhysicsMeshCollisionAPI"));

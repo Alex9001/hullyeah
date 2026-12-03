@@ -8,7 +8,7 @@ const TOOLS = {
     {
       name: "eval",
       description:
-        "Run transactional Hullyeah-Pipe v0.1 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: scan_fixture(statue|arch|chair|rock|crate,...). Ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | decompose(max_hulls=,concavity=,max_verts=). Asserts: assert watertight; assert grounded; assert components==1; assert tris<=N; assert hulls<=K; assert concavity<=R; assert uv_coverage>=R.",
+        "Run transactional Hullyeah-Pipe v0.2 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts. Sources: scan_fixture(statue|arch|chair|rock|crate,...). Ops: | weld(eps=); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.",
       inputSchema: {
         type: "object",
         properties: {
@@ -19,13 +19,17 @@ const TOOLS = {
         required: ["code"],
       },
     },
-    { name: "inspect", description: "Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV, hulls).", inputSchema: { type: "object", properties: {} } },
+    { name: "inspect", description: "Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV, bake, hulls).", inputSchema: { type: "object", properties: {} } },
     {
       name: "export",
-      description: "Export conditioned asset to .glb (with UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, or 4-view .png.",
+      description: "Export conditioned asset to .glb (embedded baked PBR + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao PNG.",
       inputSchema: {
         type: "object",
-        properties: { path: { type: "string" }, include_hulls: { type: "boolean", default: true } },
+        properties: {
+          path: { type: "string" },
+          include_hulls: { type: "boolean", default: true },
+          map: { type: "string", enum: ["studio", "normal", "ao"] },
+        },
         required: ["path"],
       },
     },
@@ -44,7 +48,7 @@ rl.on("line", (line) => {
   if (req.id === undefined) return;
 
   if (req.method === "initialize") {
-    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.1.0" } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hullyeah-3d-mcp", version: "0.2.0" } } });
   } else if (req.method === "tools/list") {
     send({ jsonrpc: "2.0", id: req.id, result: TOOLS });
   } else if (req.method === "tools/call") {
@@ -63,8 +67,13 @@ rl.on("line", (line) => {
       } else if (name === "inspect") {
         text = session.inspect();
       } else if (name === "export") {
-        const ext = String(a.path || "").split(".").pop().toLowerCase();
-        const bytes = session.exportBytes(ext, { includeHulls: a.include_hulls ?? true });
+        const lower = String(a.path || "").toLowerCase();
+        let fmt = lower.split(".").pop();
+        if (fmt === "png") {
+          if (a.map === "normal" || lower.endsWith("_normal.png") || lower.endsWith("normal.png")) fmt = "normal_png";
+          else if (a.map === "ao" || lower.endsWith("_ao.png") || lower.endsWith("ao.png")) fmt = "ao_png";
+        }
+        const bytes = session.exportBytes(fmt, { includeHulls: a.include_hulls ?? true });
         writeFileSync(a.path, bytes);
         text = `exported ${a.path} (${bytes.length} bytes)`;
       } else {

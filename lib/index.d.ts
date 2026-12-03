@@ -3,7 +3,7 @@ export interface EvalResult {
   text: string;
 }
 
-export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "svg" | "png";
+export type ExportFormat = "glb" | "obj" | "stl" | "usda" | "usda_ue" | "tscn" | "svg" | "png" | "normal_png" | "ao_png";
 
 export interface HullyeahSession {
   id: number;

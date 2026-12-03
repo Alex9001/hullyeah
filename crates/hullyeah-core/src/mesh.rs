@@ -221,14 +221,28 @@ pub struct UvReport {
     pub charts: usize,
     pub coverage: f64,
     pub overlapping_charts: usize,
+    pub texel_cv: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BakeReport {
+    pub resolution: u32,
+    pub samples: usize,
+    pub baked_texels: usize,
+    pub mean_ao: f64,
+    pub mean_normal_delta_deg: f64,
+    pub normal_png: Vec<u8>,
+    pub ao_png: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AssetState {
     pub mesh: Mesh,
+    pub high_mesh: Option<Mesh>,
     pub lods: Vec<(String, Mesh)>,
     pub hull_report: Option<HullReport>,
     pub uv_report: Option<UvReport>,
+    pub bake_report: Option<BakeReport>,
 }
 
 impl Default for AssetState {
@@ -241,9 +255,11 @@ impl AssetState {
     pub fn new() -> Self {
         Self {
             mesh: Mesh::new("asset"),
+            high_mesh: None,
             lods: Vec::new(),
             hull_report: None,
             uv_report: None,
+            bake_report: None,
         }
     }
 }

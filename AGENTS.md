@@ -15,13 +15,13 @@ Hullyeah (`hullyeah-3d`) is a pure-Rust/WASM zero-dependency headless 3D scan & 
 }
 ```
 
-### Exposed Tools (strictly `< 500` `o200k` tokens total)
+### Exposed Tools (strictly `< 600` `o200k` tokens total)
 | Tool | Purpose |
 |---|---|
-| `eval` | Execute transactional `Hullyeah-Pipe` mesh conditioning code (`strict: true` auto-rolls back if watertightness, polycount, hull count, concavity, or UV coverage contracts fail). |
-| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, volume, bbox, UV coverage, collision hulls) without mutating state. |
+| `eval` | Execute transactional `Hullyeah-Pipe` v0.2 mesh conditioning code (`remesh`, `decimate`, `uv_pack`, `bake_maps`, `decompose`; `strict: true` auto-rolls back failed contracts, standalone or piped `\| assert(...)`). |
+| `inspect` | Inspect mesh topology (`WT`, `B`, `NM`, `WC`, `C`, volume, bbox, UV coverage/`texel_cv`, baked maps, collision hulls) without mutating state. |
 | `tx` | O(1) copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`. |
-| `export` | Export conditioned asset to `.glb` (with `UCX_*` collision hulls), `.obj`, `.stl`, OpenUSD `.usda` (`UsdPhysics.CollisionAPI`), Godot 4 `.tscn` (`ConvexPolygonShape3D`), UV `.svg`, or 4-view `.png`. |
+| `export` | Export conditioned asset to `.glb` (with embedded baked Normal/AO PBR + `TANGENT` + `UCX_*` collision hulls), `.obj`, `.stl`, OpenUSD `.usda`, Godot 4 `.tscn`, UV `.svg`, 4-view `.png`, or standalone baked `normal`/`ao` PNGs. |
 
 ## 2. Shell CLI
 

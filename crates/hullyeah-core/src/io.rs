@@ -275,6 +275,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         name: String,
         positions: Vec<f32>,
         normals: Vec<f32>,
+        tangents: Vec<f32>,
         uvs: Vec<f32>,
         indices: Vec<u32>,
         min_p: [f32; 3],
@@ -285,6 +286,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
     let pack_indexed = |name: String, verts: &[Vec3], tris: &[[usize; 3]], tri_uvs: Option<&[[Vec2; 3]]>, mat_idx: usize| -> MeshPack {
         let mut positions = Vec::new();
         let mut normals = Vec::new();
+        let mut tangents = Vec::new();
         let mut uvs = Vec::new();
         let mut indices = Vec::with_capacity(tris.len() * 3);
         let mut min_p = [f32::INFINITY; 3];
@@ -303,12 +305,37 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         }
 
         if let Some(t_uvs) = tri_uvs {
-            // Deduplicate by (vertex_index, quantized_uv) so UV seams stay crisp while chart interiors stay indexed!
+            // Compute per-triangle tangent frames in glTF UV space so normal maps match bake_pbr_maps
             let mut key_map: std::collections::HashMap<(usize, i32, i32), u32> = std::collections::HashMap::with_capacity(verts.len() * 2);
+            let mut acc_t: Vec<Vec3> = Vec::new();
+            let mut acc_b: Vec<Vec3> = Vec::new();
+            let mut acc_n: Vec<Vec3> = Vec::new();
+
             for (ti, &t) in tris.iter().enumerate() {
+                let u3 = t_uvs.get(ti).copied().unwrap_or([Vec2::ZERO; 3]);
+                let p0 = verts[t[0]];
+                let p1 = verts[t[1]];
+                let p2 = verts[t[2]];
+                let e1 = p1 - p0;
+                let e2 = p2 - p0;
+                let du1 = u3[1].x - u3[0].x;
+                let dv1 = (1.0 - u3[1].y) - (1.0 - u3[0].y);
+                let du2 = u3[2].x - u3[0].x;
+                let dv2 = (1.0 - u3[2].y) - (1.0 - u3[0].y);
+                let det = du1 * dv2 - du2 * dv1;
+                let (tri_t, tri_b) = if det.abs() > 1e-12 {
+                    let f = 1.0 / det;
+                    (((e1 * dv2 - e2 * dv1) * f).norm(), ((e2 * du1 - e1 * du2) * f).norm())
+                } else {
+                    let fnm = e1.cross(e2).norm();
+                    let up = if fnm.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+                    let tt = up.cross(fnm).norm();
+                    (tt, fnm.cross(tt).norm())
+                };
+
                 for k in 0..3 {
                     let vi = t[k];
-                    let uv = t_uvs.get(ti).map(|u3| u3[k]).unwrap_or(Vec2::ZERO);
+                    let uv = u3[k];
                     let key = (vi, (uv.x * 1e4).round() as i32, (uv.y * 1e4).round() as i32);
                     let idx = *key_map.entry(key).or_insert_with(|| {
                         let id = (positions.len() / 3) as u32;
@@ -322,10 +349,28 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
                         normals.extend_from_slice(&n);
                         uvs.push(uv.x as f32);
                         uvs.push((1.0 - uv.y) as f32);
+                        acc_t.push(Vec3::ZERO);
+                        acc_b.push(Vec3::ZERO);
+                        acc_n.push(v_norms[vi]);
                         id
                     });
+                    acc_t[idx as usize] = acc_t[idx as usize] + tri_t;
+                    acc_b[idx as usize] = acc_b[idx as usize] + tri_b;
                     indices.push(idx);
                 }
+            }
+            for i in 0..acc_t.len() {
+                let n = acc_n[i];
+                let t_orth = acc_t[i] - n * n.dot(acc_t[i]);
+                let tv = if t_orth.len_sq() > 1e-14 {
+                    t_orth.norm()
+                } else {
+                    let up = if n.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+                    up.cross(n).norm()
+                };
+                let w = if n.cross(tv).dot(acc_b[i]) < 0.0 { -1.0f32 } else { 1.0f32 };
+                let ty = to_yup(tv);
+                tangents.extend_from_slice(&[ty[0], ty[1], ty[2], w]);
             }
         } else {
             // Pure indexed shared vertices (watertight & strictly convex in trimesh / PhysX / Godot!)
@@ -352,7 +397,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             min_p = [0.0; 3];
             max_p = [0.0; 3];
         }
-        MeshPack { name, positions, normals, uvs, indices, min_p, max_p, mat_idx }
+        MeshPack { name, positions, normals, tangents, uvs, indices, min_p, max_p, mat_idx }
     };
 
     let mut packs = Vec::new();
@@ -390,6 +435,19 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         for v in &pk.uvs { bin.extend_from_slice(&v.to_le_bytes()); }
         bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
 
+        let acc_tan_opt = if !pk.tangents.is_empty() {
+            let bv_tan = bvs.len();
+            let off = bin.len();
+            for v in &pk.tangents { bin.extend_from_slice(&v.to_le_bytes()); }
+            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34962}}"#, bin.len() - off));
+            let acc_tan = accs.len();
+            let vcnt = pk.positions.len() / 3;
+            accs.push(format!(r#"{{"bufferView":{bv_tan},"componentType":5126,"count":{vcnt},"type":"VEC4"}}"#));
+            Some(acc_tan)
+        } else {
+            None
+        };
+
         let bv_idx = bvs.len();
         let off = bin.len();
         for i in &pk.indices { bin.extend_from_slice(&i.to_le_bytes()); }
@@ -409,13 +467,41 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         let acc_idx = accs.len();
         accs.push(format!(r#"{{"bufferView":{bv_idx},"componentType":5125,"count":{icnt},"type":"SCALAR"}}"#));
 
+        let attrs = if let Some(acc_tan) = acc_tan_opt {
+            format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TANGENT":{acc_tan},"TEXCOORD_0":{acc_uv}"#)
+        } else {
+            format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TEXCOORD_0":{acc_uv}"#)
+        };
         meshes_json.push(format!(
-            r#"{{"name":"{}","primitives":[{{"attributes":{{"POSITION":{acc_pos},"NORMAL":{acc_norm},"TEXCOORD_0":{acc_uv}}},"indices":{acc_idx},"material":{}}}]}}"#,
+            r#"{{"name":"{}","primitives":[{{"attributes":{{{attrs}}},"indices":{acc_idx},"material":{}}}]}}"#,
             pk.name, pk.mat_idx
         ));
         nodes_json.push(format!(r#"{{"mesh":{mi},"name":"{}"}}"#, pk.name));
         scene_nodes.push(mi.to_string());
     }
+
+    // Optional embedded baked PBR Normal & Ambient Occlusion PNG textures
+    let mut textures_chunk = String::new();
+    let mat0_json = if let (Some(ref br), true) = (&asset.bake_report, asset.mesh.has_uvs()) {
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let bv_nrm = bvs.len();
+        let off_n = bin.len();
+        bin.extend_from_slice(&br.normal_png);
+        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_n},"byteLength":{}}}"#, br.normal_png.len()));
+
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let bv_ao = bvs.len();
+        let off_a = bin.len();
+        bin.extend_from_slice(&br.ao_png);
+        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_a},"byteLength":{}}}"#, br.ao_png.len()));
+
+        textures_chunk = format!(
+            r#""samplers":[{{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}}],"images":[{{"bufferView":{bv_nrm},"mimeType":"image/png"}},{{"bufferView":{bv_ao},"mimeType":"image/png"}}],"textures":[{{"sampler":0,"source":0}},{{"sampler":0,"source":1}}],"#
+        );
+        r#"{"name":"asset_pbr","pbrMetallicRoughness":{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6},"normalTexture":{"index":0},"occlusionTexture":{"index":1,"strength":1.0}}"#.to_string()
+    } else {
+        r#"{"name":"asset_pbr","pbrMetallicRoughness":{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6}}"#.to_string()
+    };
 
     while bin.len() % 4 != 0 { bin.push(0); }
 
@@ -423,8 +509,9 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         concat!(
             r#"{{"asset":{{"version":"2.0","generator":"hullyeah"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"#,
             r#""nodes":[{}],"#,
+            r#"{}"#,
             r#""materials":["#,
-            r#"{{"name":"asset_pbr","pbrMetallicRoughness":{{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6}}}},"#,
+            r#"{},"#,
             r#"{{"name":"collision_hull","alphaMode":"BLEND","pbrMetallicRoughness":{{"baseColorFactor":[0.20,0.82,0.55,0.30],"metallicFactor":0.0,"roughnessFactor":0.9}}}}"#,
             r#"],"#,
             r#""meshes":[{}],"#,
@@ -434,6 +521,8 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         ),
         scene_nodes.join(","),
         nodes_json.join(","),
+        textures_chunk,
+        mat0_json,
         meshes_json.join(","),
         bin.len(),
         bvs.join(","),
@@ -806,6 +895,26 @@ fn raster_tri(
             }
         }
     }
+}
+
+pub(crate) fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    encode_png_rgb(rgb, width, height)
+}
+
+pub fn export_normal_png(asset: &AssetState) -> Result<Vec<u8>, String> {
+    asset
+        .bake_report
+        .as_ref()
+        .map(|b| b.normal_png.clone())
+        .ok_or_else(|| "no baked normal map (run `| bake_maps()` first)".into())
+}
+
+pub fn export_ao_png(asset: &AssetState) -> Result<Vec<u8>, String> {
+    asset
+        .bake_report
+        .as_ref()
+        .map(|b| b.ao_png.clone())
+        .ok_or_else(|| "no baked AO map (run `| bake_maps()` first)".into())
 }
 
 fn encode_png_rgb(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {

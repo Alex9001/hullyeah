@@ -1,18 +1,23 @@
 pub mod math;
 pub mod mesh;
+pub mod bvh;
 pub mod repair;
+pub mod remesh;
 pub mod uv;
+pub mod bake;
 pub mod hull;
 pub mod io;
 
 #[cfg(test)]
 mod tests {
+    use crate::bake::bake_pbr_maps;
     use crate::hull::decompose_convex_hulls;
     use crate::io::{
         export_glb, export_godot_tscn, export_obj, export_stl_binary, export_studio_png,
         export_svg_sheet, export_usda, parse_glb, parse_obj, parse_stl,
     };
     use crate::mesh::{generate_scan_fixture, AssetState};
+    use crate::remesh::remesh_isotropic;
     use crate::repair::{decimate_qem, fill_holes, fix_normals, normalize, prune_components, weld};
     use crate::uv::unwrap_and_pack_uvs;
 
@@ -54,7 +59,14 @@ mod tests {
         assert!(!hr.hulls.is_empty() && hr.hulls.len() <= 6);
         assert!(hr.max_verts_per_hull <= 32);
 
-        let asset = AssetState { mesh: m, lods: Vec::new(), hull_report: Some(hr), uv_report: Some(uv) };
+        let asset = AssetState {
+            mesh: m,
+            high_mesh: None,
+            lods: Vec::new(),
+            hull_report: Some(hr),
+            uv_report: Some(uv),
+            bake_report: None,
+        };
         let glb = export_glb(&asset, true);
         assert_eq!(&glb[0..4], b"glTF");
         let reparsed = parse_glb(&glb, "roundtrip").unwrap();
@@ -95,5 +107,49 @@ mod tests {
             "multi-hull decomposition must slash concavity: single={:.3} vs multi={:.3}",
             single.concavity_ratio, multi.concavity_ratio
         );
+    }
+
+    #[test]
+    fn remesh_and_high_to_low_bake_embeds_pbr_textures_in_glb() {
+        let mut m = generate_scan_fixture("statue", 6, 0.008, 2, 2, 0.15, 10.0).unwrap();
+        weld(&mut m, 1e-4);
+        prune_components(&mut m, Some(1), 0.01);
+        fix_normals(&mut m);
+        fill_holes(&mut m, 64);
+        normalize(&mut m, Some(1.8), true, true);
+        let high = m.clone();
+
+        // Isotropic remesh preserves watertightness
+        remesh_isotropic(&mut m, 500, 2);
+        let rm = m.stats();
+        assert!(rm.watertight, "remesh must remain watertight: B={} NM={} WC={}", rm.boundary_edges, rm.non_manifold_edges, rm.winding_conflicts);
+
+        // Decimate + OBB MaxRects UV pack
+        decimate_qem(&mut m, 300);
+        let uv = unwrap_and_pack_uvs(&mut m, 45.0, 0.01);
+        assert!(uv.coverage >= 0.45, "OBB+MaxRects UV coverage expected >= 45%, got {:.1}%", uv.coverage * 100.0);
+        assert_eq!(uv.overlapping_charts, 0);
+
+        // Bake tangent-space normal + hemisphere AO from high -> low
+        let br = bake_pbr_maps(&m, &high, 128, 8).unwrap();
+        assert!(br.baked_texels > 4000, "expected substantial baked texels, got {}", br.baked_texels);
+        assert!(br.mean_ao > 0.15 && br.mean_ao <= 1.0, "unexpected mean_ao={}", br.mean_ao);
+        assert_eq!(&br.normal_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&br.ao_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let asset = AssetState {
+            mesh: m,
+            high_mesh: Some(high),
+            lods: Vec::new(),
+            hull_report: None,
+            uv_report: Some(uv),
+            bake_report: Some(br),
+        };
+        let glb = export_glb(&asset, false);
+        assert_eq!(&glb[0..4], b"glTF");
+        let glb_str = String::from_utf8_lossy(&glb);
+        assert!(glb_str.contains("\"normalTexture\""), "GLB must embed normalTexture");
+        assert!(glb_str.contains("\"occlusionTexture\""), "GLB must embed occlusionTexture");
+        assert!(glb_str.contains("\"TANGENT\""), "GLB must emit VEC4 TANGENT attribute");
     }
 }

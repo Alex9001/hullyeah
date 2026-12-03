@@ -4,11 +4,13 @@ use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+use hullyeah_core::bake::{bake_pbr_maps_with_mode, AoMode};
 use hullyeah_core::hull::decompose_convex_hulls;
 use hullyeah_core::io::{parse_glb, parse_obj, parse_stl};
 use hullyeah_core::mesh::{generate_scan_fixture, AssetState};
 #[cfg(not(target_arch = "wasm32"))]
 use hullyeah_core::mesh::Mesh;
+use hullyeah_core::remesh::remesh_isotropic;
 use hullyeah_core::repair::{decimate_qem, fill_holes, fix_normals, normalize, prune_components, weld};
 use hullyeah_core::uv::unwrap_and_pack_uvs;
 
@@ -62,7 +64,14 @@ impl Session {
             other => return Err(format!("unsupported input mesh format '{other}' (use .glb, .obj, or .stl)")),
         };
         self.history.push(self.asset.clone());
-        self.asset = AssetState { mesh: m, lods: Vec::new(), hull_report: None, uv_report: None };
+        self.asset = AssetState {
+            mesh: m,
+            high_mesh: None,
+            lods: Vec::new(),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+        };
         Ok(self.inspect())
     }
 
@@ -181,6 +190,8 @@ fn check_assert(asset: &AssetState, st: &hullyeah_core::mesh::MeshStats, expr: &
         "concavity" => asset.hull_report.as_ref().map_or(1.0, |h| h.concavity_ratio),
         "uv_coverage" => asset.uv_report.as_ref().map_or(0.0, |u| u.coverage),
         "uv_charts" => asset.uv_report.as_ref().map_or(0.0, |u| u.charts as f64),
+        "texel_cv" => asset.uv_report.as_ref().map_or(1.0, |u| u.texel_cv),
+        "mean_ao" => asset.bake_report.as_ref().map_or(0.0, |b| b.mean_ao),
         "lods" => asset.lods.len() as f64,
         other => return Err(format!("unknown assert metric '{other}'")),
     };
@@ -216,8 +227,14 @@ fn format_summary(ok: bool, ms: f64, asset: &AssetState, prev_tris: usize, error
     ));
     if let Some(ref uv) = asset.uv_report {
         out.push_str(&format!(
-            "uv: charts={} coverage={:.1}% overlap={}\n",
-            uv.charts, uv.coverage * 100.0, uv.overlapping_charts
+            "uv: charts={} coverage={:.1}% overlap={} texel_cv={:.2}\n",
+            uv.charts, uv.coverage * 100.0, uv.overlapping_charts, uv.texel_cv
+        ));
+    }
+    if let Some(ref br) = asset.bake_report {
+        out.push_str(&format!(
+            "bake: res={}x{} texels={} mean_ao={:.2} avg_nrm_delta={:.1}deg\n",
+            br.resolution, br.resolution, br.baked_texels, br.mean_ao, br.mean_normal_delta_deg
         ));
     }
     if !asset.lods.is_empty() {
@@ -343,7 +360,14 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let scale = opt_f64(&call, "scale")?.unwrap_or(1.0);
                 let mut m = generate_scan_fixture(&kind, subdiv, noise, holes, floaters, flip, scale)?;
                 if let Some(ref n) = lhs_name { m.name = n.clone(); }
-                *asset = AssetState { mesh: m, lods: Vec::new(), hull_report: None, uv_report: None };
+                *asset = AssetState {
+                    mesh: m,
+                    high_mesh: None,
+                    lods: Vec::new(),
+                    hull_report: None,
+                    uv_report: None,
+                    bake_report: None,
+                };
             }
             "load" => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -363,7 +387,14 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                         }
                         other => return Err(format!("unsupported format '{other}'")),
                     };
-                    *asset = AssetState { mesh: m, lods: Vec::new(), hull_report: None, uv_report: None };
+                    *asset = AssetState {
+                        mesh: m,
+                        high_mesh: None,
+                        lods: Vec::new(),
+                        hull_report: None,
+                        uv_report: None,
+                        bake_report: None,
+                    };
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -395,12 +426,32 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let center = opt_bool(&call, "center")?.unwrap_or(true);
                 let ground = opt_bool(&call, "ground")?.unwrap_or(true);
                 normalize(&mut asset.mesh, h, center, ground);
+                if let Some(ref mut hm) = asset.high_mesh {
+                    normalize(hm, h, center, ground);
+                }
+            }
+            "remesh" | "retopo" => {
+                if asset.high_mesh.is_none() {
+                    asset.high_mesh = Some(asset.mesh.clone());
+                }
+                let target = opt_f64_pos(&call, 0, "tris")?
+                    .or(opt_f64(&call, "target")?)
+                    .unwrap_or(asset.mesh.tris.len() as f64) as usize;
+                let iters = opt_f64(&call, "iters")?.unwrap_or(3.0) as usize;
+                remesh_isotropic(&mut asset.mesh, target, iters);
+                asset.uv_report = None;
+                asset.bake_report = None;
             }
             "decimate" => {
+                if asset.high_mesh.is_none() {
+                    asset.high_mesh = Some(asset.mesh.clone());
+                }
                 let target = opt_f64_pos(&call, 0, "tris")?
                     .or(opt_f64(&call, "target")?)
                     .ok_or("decimate requires tris=N")? as usize;
                 decimate_qem(&mut asset.mesh, target);
+                asset.uv_report = None;
+                asset.bake_report = None;
             }
             "lod" => {
                 asset.lods.clear();
@@ -422,6 +473,19 @@ fn exec_pipe(asset: &mut AssetState, stmt: &str, asserts: &mut Vec<String>) -> R
                 let margin = opt_f64(&call, "margin")?.unwrap_or(0.01);
                 let rep = unwrap_and_pack_uvs(&mut asset.mesh, angle, margin);
                 asset.uv_report = Some(rep);
+            }
+            "bake_maps" | "bake" => {
+                let res = opt_f64_pos(&call, 0, "res")?
+                    .or(opt_f64(&call, "size")?)
+                    .unwrap_or(256.0) as u32;
+                let samples = opt_f64(&call, "samples")?.unwrap_or(16.0) as usize;
+                let ao_mode = match call.kw.get("ao").and_then(|v| v.as_str().ok()).as_deref() {
+                    Some("ray") | Some("raytrace") => AoMode::Raytrace,
+                    _ => AoMode::FastSdf,
+                };
+                let high = asset.high_mesh.as_ref().unwrap_or(&asset.mesh);
+                let br = bake_pbr_maps_with_mode(&asset.mesh, high, res, samples, ao_mode)?;
+                asset.bake_report = Some(br);
             }
             "decompose" | "hulls" => {
                 let max_hulls = opt_f64(&call, "max_hulls")?
@@ -522,7 +586,7 @@ fn opt_bool(c: &Call, key: &str) -> Result<Option<bool>, String> {
 
 /// Compact ~340-token zero-shot language reference.
 pub fn spec_text() -> &'static str {
-    r#"# Hullyeah-Pipe v0.1 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
+    r#"# Hullyeah-Pipe v0.2 Spec (Z-up, meters; glTF/Godot Y-up auto-converted)
 Syntax: `name = source | op | op` (multi-line `|` ok, `#` comments).
 
 Sources:
@@ -536,19 +600,23 @@ Conditioning Pipeline (pure-Rust, zero external deps):
   | fix_normals()                         # consistent dual-graph winding + positive outward volume
   | fill_holes(max_edges=64)              # triangulate open boundary loops -> watertight
   | normalize(height=1.8, center=true, ground=true)
+  | remesh(tris=800, iters=3)             # Botsch-Kobbelt isotropic remesh + BVH re-projection
   | decimate(tris=1000)                   # Garland-Heckbert QEM manifold edge collapse
   | lod(0.5, 0.25)                        # generate QEM LOD chain
-  | uv_pack(angle=45, margin=0.01)        # angle-chart unwrap + 0-overlap shelf-pack into [0,1]^2
+  | uv_pack(angle=45, margin=0.01)        # OBB + MaxRects BSSF UV atlas pack into [0,1]^2
+  | bake_maps(res=256, samples=16, ao="sdf") # high->low tangent Normal + Fast-SDF-AO embedded in .glb
   | decompose(max_hulls=8, concavity=0.08, max_verts=32)  # CoACD-style convex collision hulls
 
-Strict Game-Ready Contracts (auto-rollback on fail under --strict):
+Strict Game-Ready Contracts (standalone or piped `| assert(...)`, auto-rollback on fail):
   assert watertight                       # WT=ok, B=0, NM=0, WC=0
   assert grounded                         # min.z == 0
   assert components == 1
   assert tris <= 1500
   assert hulls <= 8
   assert concavity <= 0.15
-  assert uv_coverage >= 0.30
+  assert uv_coverage >= 0.45
+  assert texel_cv <= 0.35
+  assert mean_ao >= 0.30
 "#
 }
 

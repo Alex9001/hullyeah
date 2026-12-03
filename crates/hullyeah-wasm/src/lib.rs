@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use hullyeah_core::io::{
-    export_glb, export_godot_tscn, export_obj, export_stl_binary, export_studio_png,
-    export_svg_sheet, export_usda,
+    export_ao_png, export_glb, export_godot_tscn, export_normal_png, export_obj,
+    export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
 };
 use hullyeah_lang::{gbnf_grammar, spec_text, Session};
 
@@ -107,6 +107,8 @@ unsafe fn read_utf8(ptr: *const u8, len: usize) -> Result<String, String> {
             "tscn" => Ok(export_godot_tscn(&sess.asset).into_bytes()),
             "svg" => Ok(export_svg_sheet(&sess.asset).into_bytes()),
             "png" => Ok(export_studio_png(&sess.asset, 760, 560)),
+            "normal_png" | "normal" => export_normal_png(&sess.asset),
+            "ao_png" | "ao" => export_ao_png(&sess.asset),
             other => Err(format!("unsupported format '{other}'")),
         };
         match res { Ok(b) => s.set_ok_bytes(b), Err(e) => s.set_err(e) }

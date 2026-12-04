@@ -2,6 +2,10 @@
 
 **A 913 KB native (826 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, quad-dominant pairing (`quadrify`), K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
+<p align="center">
+  <img src="assets/readme_hero.png" alt="Hullyeah — 913 KB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
+</p>
+
 Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
 
 ---
@@ -21,6 +25,10 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 | **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
 | **CPU Normal + AO/ORM Bake (`256²` vs 64-spp RT)** | 594.5 ms (`Ray64`) | **66.8 ms** (`8.9×` faster), **`MAE = 0.0323`**, **`PSNR = 26.69 dB`**, **0 grain** | **-31.0% MAE**, **+2.25 dB** vs heuristic SDF-AO |
 | **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + glTF Packed ORM / Normal / Albedo / `TANGENT` / `LOD1` / `LOD2` | Verified |
+
+<p align="center">
+  <img src="assets/readme_diagnostics.png" alt="Built-In Zero-GPU Warm Clay & Zebra Diagnostic Lenses + 5 Compiled 8-Bit Neural Scorers (5.1 KB)" width="100%" />
+</p>
 
 ### Forma ↔ Hullyeah Bidirectional Interoperability & High-Poly Toughness
 
@@ -62,6 +70,10 @@ Across **24 blind trials** (`flash_lite`, `flash`, `pro` × 4 tasks `M1`–`M4` 
 | **Mean Turn-1 Code Tokens (`o200k`)** | 6,228.5 | **141.2** | **44.1× fewer tokens** |
 | **Mean Cumulative Tokens** | 12,443.6 | **162.0** | **76.8× fewer tokens** |
 | **Mean Passing Latency** | 5,129.3 ms *(med 1,616.6 ms)* | **28.7 ms** *(med 26.6 ms)* | **178.7× faster mean** |
+
+<p align="center">
+  <img src="assets/readme_benchmarks.png" alt="Head-to-Head Benchmarks: Blender & Python vs. Hullyeah + 1,000-Model Stress Suite" width="100%" />
+</p>
 
 Full audits: [`docs/PHASE1_ARCHITECTURE_AUDIT.md`](docs/PHASE1_ARCHITECTURE_AUDIT.md) · [`docs/PHASE2_LANGUAGE_ABLATION.md`](docs/PHASE2_LANGUAGE_ABLATION.md) · Reproducible harness: [`bench/eval_ablation.py`](bench/eval_ablation.py).
 

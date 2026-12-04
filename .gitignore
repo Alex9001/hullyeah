@@ -7,6 +7,7 @@
 *.usda
 *.tscn
 *.png
+!assets/*.png
 *.svg
 *.log
 __pycache__/

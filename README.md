@@ -1,9 +1,9 @@
 # Hullyeah (`hullyeah-3d`)
 
-**A 913 KB native (826 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, quad-dominant pairing (`quadrify`), K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
+**A 962 KB native (846 KB WASM) pure-Rust, zero-dependency headless 3D scan, CAD & robotics mesh conditioner — featuring multi-core work-stealing `hullyeah batch` (`369–400 meshes/s`, `2.71 ms/mesh`), 32-byte `f32` BVH + ARM64 NEON `int8` SIMD baking, multi-material PBR + Packed ORM baking, multi-part assembly conditioning, exact polyhedral inertia + MuJoCo MJCF / URDF / OpenUSD Physics export, Scan-to-CAD alignment/planar simplification, quad-dominant pairing (`quadrify`), K/R/U region-locked `local_remesh`, shrinkage-compensated Loop `subdivide`, crease-aware volume-preserving `fair`, Make-It-Stand `stabilize`, Tier-0 spatial contact-graph & symmetry `audit`, warm studio clay + Zebra diagnostic PNG lenses, watertight voxel remeshing + BVH self-intersection checks, and 5 compiled-in `int8` kernel micro-models (`5.1 KB` total) for CLI, MCP server, and npm/WASM.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Hullyeah — 913 KB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
+  <img src="assets/readme_hero.png" alt="Hullyeah — 962 KB Pure-Rust 3D Mesh Conditioner for Games, CAD & Robotics" width="100%" />
 </p>
 
 Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** conditioning stack with a single zero-dependency Rust/WASM binary that turns messy Tripo / Meshy / Rodin / photogrammetry / Forma CAD `.glb`, `.obj`, and `.stl` meshes into watertight, zero-self-intersection, grounded, remeshed/decimated, tightly UV-packed, Normal+ORM+Albedo-baked, multi-LOD, multi-part collision & physics-ready assets in milliseconds — and cleanly conditions raw scans back into Forma's CAD boolean kernel.
@@ -14,16 +14,18 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 
 | Metric | Incumbent (`Blender.app` / Python `trimesh` + `xatlas`) | **`hullyeah` v0.3 (`--strict`)** | Delta |
 |---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **913 KB** CLI · **897 KB** MCP · **826 KB** WASM | **~1,040× smaller** |
+| **Binary / Install Footprint** | **953 MB** (`Blender.app`) | **962 KB** CLI · **946 KB** MCP · **846 KB** WASM | **~990× smaller** |
 | **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **0** (`std` only, 0 WASM imports) | Pure Rust |
-| **Cold Run Latency (Repair + UV + Hull + Export)** | **1,550 ms** (`trimesh` + `xatlas`, *no QEM, 1 hull*) | **13–22 ms** (`M1`–`M4`) · **35.3 ms** median across 1,000 CAD/scan meshes | **~44×–77× faster** |
+| **Cold Single-Mesh CLI Run** | **2,008.7 ms** (`Blender`) · **1,550 ms** (`trimesh`+`xatlas`) | **15.2 ms** (`statue`, *full QEM + UV + hulls + GLB*) | **`132×` vs Blender · `~100×` vs Python** |
+| **Multi-Core `hullyeah batch` (200 `.glb`s)** | **2,008.7 ms/mesh** (`Blender`) · **1,616.6 ms/mesh** (`Python`) | **2.71 ms/mesh** (`541.8 ms` med / `500.1 ms` best = **`369–400 meshes/s`**) | **`741×` vs Blender · `596×` vs Python** |
 | **327k-Tri High-Poly Scan (`load + weld + repair + normals`)** | — | **`58.6 ms` load** · **`1.95 s` full 327k-tri repair** (flat-sort DSU `stats()`) | Verified on 983k raw verts |
 | **Peak Memory RSS** | **99.4 MB** | **4.58 MB** (`statue`) · **4.89 MB** (`arch`) | **~21.7× less RAM** |
 | **MCP Tool Schema Budget** | — | **633 `o200k` tokens** (100% native ↔ WASM parity) | Strictly `< 650` |
 | **1,000-Model Held-Out Forma Stress Test** | — | **1,000 / 1,000 (100.0% PASS)** in **10.14 s** total (`P95 = 130.0 ms`, external `trimesh` oracle) | 10 families × 100 seeds |
 | **Exact Polyhedral Inertia vs. `trimesh` Oracle** | `trimesh` + `scipy` | **`< 2.1e-5` rel err** (`< 1e-9` exact verts) across multi-material Forma assemblies → MJCF / URDF / OpenUSD | Auto density + stability |
 | **UV Atlas Coverage (1,000-Model Held-Out Mean)** | 61.7%–70.6% (C++ `xatlas`) | **67.1%** mean across 1,000 meshes (`75.3%` flanges, `73.0%` bolts, `70.6%` enclosures) | **+6.4 pp** via `int8` UV policies |
-| **CPU Normal + AO/ORM Bake (`256²` vs 64-spp RT)** | 594.5 ms (`Ray64`) | **66.8 ms** (`8.9×` faster), **`MAE = 0.0323`**, **`PSNR = 26.69 dB`**, **0 grain** | **-31.0% MAE**, **+2.25 dB** vs heuristic SDF-AO |
+| **CPU Normal + AO/ORM Bake (`256²` / `512²` vs 64-spp RT)** | 594.5 ms (`Ray64` `256²`) | **20.8 ms** `256²` (**`28.6×`** faster, NEON + parallel) · **69.3 ms** `512²`, **`MAE = 0.0323`**, **0 grain** | **-31.0% MAE**, **+2.25 dB** vs heuristic SDF-AO |
+| **Watertight Voxel Remesh (`res=64`)** | — | **55.5 ms** (parallel narrow-band + plane early-out + flat CSR + 32B `f32` BVH) | **`3.8×` faster** than v0.2 |
 | **External Oracle (`trimesh`)** | — | **100%** of `UCX_*` hulls verified `WT=True, is_convex=True, V<=32` + glTF Packed ORM / Normal / Albedo / `TANGENT` / `LOD1` / `LOD2` | Verified |
 
 <p align="center">
@@ -109,6 +111,11 @@ hullyeah eval --strict \
   --render preview_4view.png \
   --zebra preview_zebra.png \
   examples/concave_arch.hull
+
+# Multi-core work-stealing batch conditioning (~369-400 meshes/s, 2.71 ms/mesh, zero spawn overhead)
+hullyeah batch --out-dir ./ready --out-fmt glb --jobs 8 \
+  -e '| weld(eps=1e-4) | keep_largest(1) | fix_normals() | fill_holes() | decimate(tris=1500) | uv_pack() | decompose(max_hulls=6) | assert(watertight)' \
+  ./raw_scans/*.glb
 
 # Stream directly via stdin/stdout for Scan-to-CAD (Hullyeah -> Forma) in mm
 cat raw_tilted_scan.glb \

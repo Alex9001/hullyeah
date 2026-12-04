@@ -5,18 +5,32 @@ use crate::mesh::Mesh;
 use crate::qem_policy::{extract_live_qem_features, score_qem_multiplier};
 
 /// Spatial-hash vertex welding (27-neighbor exact-radius check) + duplicate & degenerate
-/// triangle removal + compaction. Preserves per-triangle UVs and per-vertex colors.
+/// triangle removal + compaction. Preserves per-triangle UVs, colors, materials, and named sub-parts.
+/// Automatically isolates welding per sub-part when the mesh carries multiple named assembly parts.
 pub fn weld(mesh: &mut Mesh, eps: f64) {
+    let keep_parts = mesh.used_part_count() > 1;
+    weld_ex(mesh, eps, keep_parts);
+}
+
+/// Spatial-hash vertex welding with explicit `preserve_parts` control:
+/// when `preserve_parts` is `true` on a multi-part assembly, coincident vertices belonging to
+/// different named parts are never fused together (preserving articulated sub-bodies).
+pub fn weld_ex(mesh: &mut Mesh, eps: f64, preserve_parts: bool) {
     let eps = eps.max(1e-8);
     let eps2 = eps * eps;
     let inv = 1.0 / eps;
-    let mut cell_map: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::with_capacity(mesh.verts.len());
-    let mut remap = vec![0usize; mesh.verts.len()];
-    let mut new_verts: Vec<Vec3> = Vec::with_capacity(mesh.verts.len());
     let keep_colors = mesh.has_colors();
+    let keep_uvs = mesh.has_uvs();
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
+    let isolate_parts = preserve_parts && keep_parts;
+
+    let mut cell_map: HashMap<(u16, i64, i64, i64), Vec<usize>> = HashMap::with_capacity(mesh.verts.len());
+    let mut new_verts: Vec<Vec3> = Vec::with_capacity(mesh.verts.len());
     let mut new_colors: Vec<[f32; 4]> = if keep_colors { Vec::with_capacity(mesh.verts.len()) } else { Vec::new() };
 
-    for (i, &v) in mesh.verts.iter().enumerate() {
+    let mut weld_vertex = |vi: usize, part_bucket: u16| -> usize {
+        let v = mesh.verts[vi];
         let cx = (v.x * inv).floor() as i64;
         let cy = (v.y * inv).floor() as i64;
         let cz = (v.z * inv).floor() as i64;
@@ -26,7 +40,7 @@ pub fn weld(mesh: &mut Mesh, eps: f64) {
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(bucket) = cell_map.get(&(cx + dx, cy + dy, cz + dz)) {
+                    if let Some(bucket) = cell_map.get(&(part_bucket, cx + dx, cy + dy, cz + dz)) {
                         for &cand in bucket {
                             let d2 = (new_verts[cand] - v).len_sq();
                             if d2 <= best_d2 {
@@ -41,50 +55,95 @@ pub fn weld(mesh: &mut Mesh, eps: f64) {
                 }
             }
         }
-
         if let Some(idx) = found {
-            remap[i] = idx;
+            idx
         } else {
             let idx = new_verts.len();
-            cell_map.entry((cx, cy, cz)).or_default().push(idx);
+            cell_map.entry((part_bucket, cx, cy, cz)).or_default().push(idx);
             new_verts.push(v);
             if keep_colors {
-                new_colors.push(mesh.colors[i]);
+                new_colors.push(mesh.colors[vi]);
             }
-            remap[i] = idx;
+            idx
         }
-    }
+    };
 
     let mut seen_tris: HashSet<[usize; 3]> = HashSet::with_capacity(mesh.tris.len());
     let mut new_tris: Vec<[usize; 3]> = Vec::with_capacity(mesh.tris.len());
     let mut new_uvs = Vec::new();
-    let keep_uvs = mesh.has_uvs();
+    let mut new_mats = Vec::new();
+    let mut new_parts = Vec::new();
 
-    for (ti, &t) in mesh.tris.iter().enumerate() {
-        let a = remap[t[0]];
-        let b = remap[t[1]];
-        let c = remap[t[2]];
-        if a == b || b == c || c == a {
-            continue;
+    if isolate_parts {
+        // First pass: weld vertices strictly within their own part bucket (so touching parts never fuse!)
+        let mut part_v_remap: HashMap<(u16, usize), usize> = HashMap::with_capacity(mesh.verts.len());
+        let mut remapped_tris: Vec<([usize; 3], usize, u16)> = Vec::with_capacity(mesh.tris.len());
+        for (ti, &t) in mesh.tris.iter().enumerate() {
+            let pid = mesh.tri_part[ti];
+            let a = *part_v_remap.entry((pid, t[0])).or_insert_with(|| weld_vertex(t[0], pid));
+            let b = *part_v_remap.entry((pid, t[1])).or_insert_with(|| weld_vertex(t[1], pid));
+            let c = *part_v_remap.entry((pid, t[2])).or_insert_with(|| weld_vertex(t[2], pid));
+            remapped_tris.push(([a, b, c], ti, pid));
         }
-        let area = 0.5 * (new_verts[b] - new_verts[a]).cross(new_verts[c] - new_verts[a]).len();
-        if area < 1e-14 {
-            continue;
+        drop(weld_vertex);
+        for ([a, b, c], ti, pid) in remapped_tris {
+            if a == b || b == c || c == a {
+                continue;
+            }
+            let area = 0.5 * (new_verts[b] - new_verts[a]).cross(new_verts[c] - new_verts[a]).len();
+            if area < 1e-14 {
+                continue;
+            }
+            let mut canonical = [a, b, c];
+            canonical.sort_unstable();
+            if !seen_tris.insert(canonical) {
+                continue;
+            }
+            new_tris.push([a, b, c]);
+            if keep_uvs { new_uvs.push(mesh.uvs[ti]); }
+            if keep_mats { new_mats.push(mesh.tri_mat[ti]); }
+            new_parts.push(pid);
         }
-        let mut canonical = [a, b, c];
-        canonical.sort_unstable();
-        if !seen_tris.insert(canonical) {
-            continue;
+    } else {
+        let mut remap = vec![0usize; mesh.verts.len()];
+        for i in 0..mesh.verts.len() {
+            remap[i] = weld_vertex(i, 0);
         }
-        new_tris.push([a, b, c]);
-        if keep_uvs {
-            new_uvs.push(mesh.uvs[ti]);
+        drop(weld_vertex);
+        for (ti, &t) in mesh.tris.iter().enumerate() {
+            let a = remap[t[0]];
+            let b = remap[t[1]];
+            let c = remap[t[2]];
+            if a == b || b == c || c == a {
+                continue;
+            }
+            let area = 0.5 * (new_verts[b] - new_verts[a]).cross(new_verts[c] - new_verts[a]).len();
+            if area < 1e-14 {
+                continue;
+            }
+            let mut canonical = [a, b, c];
+            canonical.sort_unstable();
+            if !seen_tris.insert(canonical) {
+                continue;
+            }
+            new_tris.push([a, b, c]);
+            if keep_uvs { new_uvs.push(mesh.uvs[ti]); }
+            if keep_mats { new_mats.push(mesh.tri_mat[ti]); }
+            if keep_parts { new_parts.push(mesh.tri_part[ti]); }
         }
     }
 
     mesh.verts = new_verts;
     mesh.tris = new_tris;
     mesh.uvs = new_uvs;
+    mesh.tri_mat = new_mats;
+    if !preserve_parts && keep_parts {
+        // Explicit `preserve_parts=false` intentionally merges the assembly into a single mesh
+        mesh.part_names.clear();
+        mesh.tri_part.clear();
+    } else {
+        mesh.tri_part = new_parts;
+    }
     mesh.colors = new_colors;
     compact_unused_verts(mesh);
 }
@@ -120,6 +179,8 @@ pub fn repair_non_manifold(mesh: &mut Mesh) -> usize {
     let mut actions = 0usize;
     let keep_uvs = mesh.has_uvs();
     let keep_colors = mesh.has_colors();
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
 
     // 1. Deduplicate identical vertex-set faces & degenerate triangles
     let mut seen: HashSet<[usize; 3]> = HashSet::with_capacity(mesh.tris.len());
@@ -203,16 +264,26 @@ pub fn repair_non_manifold(mesh: &mut Mesh) -> usize {
     if actions > 0 {
         let mut new_tris = Vec::with_capacity(mesh.tris.len());
         let mut new_uvs = Vec::new();
+        let mut new_mats = Vec::new();
+        let mut new_parts = Vec::new();
         for (ti, &t) in mesh.tris.iter().enumerate() {
             if alive[ti] {
                 new_tris.push(t);
                 if keep_uvs {
                     new_uvs.push(mesh.uvs[ti]);
                 }
+                if keep_mats {
+                    new_mats.push(mesh.tri_mat[ti]);
+                }
+                if keep_parts {
+                    new_parts.push(mesh.tri_part[ti]);
+                }
             }
         }
         mesh.tris = new_tris;
         mesh.uvs = new_uvs;
+        mesh.tri_mat = new_mats;
+        mesh.tri_part = new_parts;
     }
 
     // 3. Split true non-manifold "pinch" vertices (e.g., two closed shells touching at one vertex).
@@ -362,10 +433,19 @@ pub fn reorient_up(mesh: &mut Mesh, up: &str) -> Result<(), String> {
 /// Partition triangles into edge-connected components and keep only the largest `max_keep`
 /// components (or all components with at least `min_ratio * total_tris` triangles).
 pub fn prune_components(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64) {
+    prune_components_ex(mesh, max_keep, min_ratio, false);
+}
+
+/// Component pruning with optional `preserve_parts`: when `true`, applies `max_keep` / `min_ratio`
+/// independently inside each named sub-part so stray floaters are stripped without deleting smaller
+/// legitimate assembly parts.
+pub fn prune_components_ex(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64, preserve_parts: bool) {
     let n = mesh.tris.len();
     if n == 0 {
         return;
     }
+    let keep_parts = mesh.has_parts();
+    let per_part = preserve_parts && keep_parts;
     let mut edge_tris: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(n * 2);
     for (ti, &t) in mesh.tris.iter().enumerate() {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -378,7 +458,7 @@ pub fn prune_components(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64
         if ts.len() >= 2 {
             for &a in ts {
                 for &b in ts {
-                    if a != b {
+                    if a != b && (!per_part || mesh.tri_part[a] == mesh.tri_part[b]) {
                         adj[a].push(b);
                     }
                 }
@@ -387,7 +467,7 @@ pub fn prune_components(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64
     }
 
     let mut comp_id = vec![usize::MAX; n];
-    let mut comp_sizes: Vec<(usize, usize)> = Vec::new();
+    let mut comp_sizes: Vec<(usize, usize, u16)> = Vec::new();
     let mut q = VecDeque::new();
     for i in 0..n {
         if comp_id[i] != usize::MAX {
@@ -395,6 +475,7 @@ pub fn prune_components(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64
         }
         let cid = comp_sizes.len();
         let mut sz = 0usize;
+        let pid = if keep_parts { mesh.tri_part[i] } else { 0 };
         comp_id[i] = cid;
         q.push_back(i);
         while let Some(u) = q.pop_front() {
@@ -406,35 +487,65 @@ pub fn prune_components(mesh: &mut Mesh, max_keep: Option<usize>, min_ratio: f64
                 }
             }
         }
-        comp_sizes.push((cid, sz));
+        comp_sizes.push((cid, sz, pid));
     }
 
-    comp_sizes.sort_by(|a, b| b.1.cmp(&a.1));
-    let min_tris = ((n as f64) * min_ratio).ceil() as usize;
     let mut keep_cids: HashSet<usize> = HashSet::new();
-    for (rank, &(cid, sz)) in comp_sizes.iter().enumerate() {
-        if let Some(mk) = max_keep {
-            if rank < mk {
+    if per_part {
+        let mut by_part: HashMap<u16, Vec<(usize, usize)>> = HashMap::new();
+        for (cid, sz, pid) in comp_sizes {
+            by_part.entry(pid).or_default().push((cid, sz));
+        }
+        for (_, mut list) in by_part {
+            list.sort_by(|a, b| b.1.cmp(&a.1));
+            let part_total: usize = list.iter().map(|(_, s)| *s).sum();
+            let min_tris = ((part_total as f64) * min_ratio).ceil() as usize;
+            for (rank, &(cid, sz)) in list.iter().enumerate() {
+                if let Some(mk) = max_keep {
+                    if rank < mk { keep_cids.insert(cid); }
+                } else if sz >= min_tris || rank == 0 {
+                    keep_cids.insert(cid);
+                }
+            }
+        }
+    } else {
+        comp_sizes.sort_by(|a, b| b.1.cmp(&a.1));
+        let min_tris = ((n as f64) * min_ratio).ceil() as usize;
+        for (rank, &(cid, sz, _)) in comp_sizes.iter().enumerate() {
+            if let Some(mk) = max_keep {
+                if rank < mk {
+                    keep_cids.insert(cid);
+                }
+            } else if sz >= min_tris || rank == 0 {
                 keep_cids.insert(cid);
             }
-        } else if sz >= min_tris || rank == 0 {
-            keep_cids.insert(cid);
         }
     }
 
     let keep_uvs = mesh.has_uvs();
+    let keep_mats = mesh.has_materials();
     let mut new_tris = Vec::with_capacity(n);
     let mut new_uvs = Vec::new();
+    let mut new_mats = Vec::new();
+    let mut new_parts = Vec::new();
     for (ti, t) in mesh.tris.iter().copied().enumerate() {
         if keep_cids.contains(&comp_id[ti]) {
             new_tris.push(t);
             if keep_uvs {
                 new_uvs.push(mesh.uvs[ti]);
             }
+            if keep_mats {
+                new_mats.push(mesh.tri_mat[ti]);
+            }
+            if keep_parts {
+                new_parts.push(mesh.tri_part[ti]);
+            }
         }
     }
     mesh.tris = new_tris;
     mesh.uvs = new_uvs;
+    mesh.tri_mat = new_mats;
+    mesh.tri_part = new_parts;
     compact_unused_verts(mesh);
 }
 
@@ -529,11 +640,29 @@ pub fn fix_normals(mesh: &mut Mesh) {
 /// via 3D Newell-plane ear clipping (with manifold chord check and centroid-fan fallback)
 /// so curved & concave holes close cleanly without self-intersecting spikes.
 pub fn fill_holes(mesh: &mut Mesh, max_edges: usize) -> usize {
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
     let mut directed: HashMap<(usize, usize), usize> = HashMap::with_capacity(mesh.tris.len() * 3);
+    let mut edge_mat: HashMap<(usize, usize), u16> = if keep_mats {
+        HashMap::with_capacity(mesh.tris.len() * 3)
+    } else {
+        HashMap::new()
+    };
+    let mut edge_part: HashMap<(usize, usize), u16> = if keep_parts {
+        HashMap::with_capacity(mesh.tris.len() * 3)
+    } else {
+        HashMap::new()
+    };
     let mut existing_edges: HashSet<(usize, usize)> = HashSet::with_capacity(mesh.tris.len() * 2);
-    for &t in &mesh.tris {
+    for (ti, &t) in mesh.tris.iter().enumerate() {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *directed.entry((u, v)).or_insert(0) += 1;
+            if keep_mats {
+                edge_mat.insert((u, v), mesh.tri_mat[ti]);
+            }
+            if keep_parts {
+                edge_part.insert((u, v), mesh.tri_part[ti]);
+            }
             existing_edges.insert(if u < v { (u, v) } else { (v, u) });
         }
     }
@@ -613,10 +742,27 @@ pub fn fill_holes(mesh: &mut Mesh, max_edges: usize) -> usize {
                 continue;
             }
 
+            let loop_mat = if keep_mats {
+                edge_mat.get(&(loop_verts[1], loop_verts[0])).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let loop_part = if keep_parts {
+                edge_part.get(&(loop_verts[1], loop_verts[0])).copied().unwrap_or(0)
+            } else {
+                0
+            };
+
             if loop_verts.len() == 3 {
                 mesh.tris.push([loop_verts[0], loop_verts[1], loop_verts[2]]);
                 if !mesh.uvs.is_empty() {
                     mesh.uvs.push([crate::math::Vec2::ZERO; 3]);
+                }
+                if keep_mats {
+                    mesh.tri_mat.push(loop_mat);
+                }
+                if keep_parts {
+                    mesh.tri_part.push(loop_part);
                 }
                 holes_filled += 1;
                 continue;
@@ -631,6 +777,12 @@ pub fn fill_holes(mesh: &mut Mesh, max_edges: usize) -> usize {
                     mesh.tris.push(tri);
                     if !mesh.uvs.is_empty() {
                         mesh.uvs.push([crate::math::Vec2::ZERO; 3]);
+                    }
+                    if keep_mats {
+                        mesh.tri_mat.push(loop_mat);
+                    }
+                    if keep_parts {
+                        mesh.tri_part.push(loop_part);
                     }
                 }
             } else {
@@ -659,6 +811,12 @@ pub fn fill_holes(mesh: &mut Mesh, max_edges: usize) -> usize {
                     mesh.tris.push([v0, v1, c_idx]);
                     if !mesh.uvs.is_empty() {
                         mesh.uvs.push([crate::math::Vec2::ZERO; 3]);
+                    }
+                    if keep_mats {
+                        mesh.tri_mat.push(loop_mat);
+                    }
+                    if keep_parts {
+                        mesh.tri_part.push(loop_part);
                     }
                 }
             }
@@ -900,6 +1058,10 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
     let mut verts = mesh.verts.clone();
     let keep_colors = mesh.has_colors();
     let mut colors = if keep_colors { mesh.colors.clone() } else { Vec::new() };
+    let keep_mats = mesh.has_materials();
+    let tri_mat = if keep_mats { mesh.tri_mat.clone() } else { Vec::new() };
+    let keep_parts = mesh.has_parts();
+    let tri_part = if keep_parts { mesh.tri_part.clone() } else { Vec::new() };
     let mut tris = mesh.tris.clone();
     let mut tri_alive = vec![true; nt];
     let mut vert_alive = vec![true; nv];
@@ -927,6 +1089,20 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let k = if u < v { (u, v) } else { (v, u) };
             *edge_cnt.entry(k).or_insert(0) += 1;
+        }
+    }
+
+    // Detect material-seam & part-seam vertices so multi-material / multi-part borders stay sharp
+    let mut is_mat_seam = vec![false; nv];
+    if keep_mats || keep_parts {
+        for vi in 0..nv {
+            if let Some(&first_ti) = vert_tris[vi].first() {
+                let mat_seam = keep_mats && vert_tris[vi].iter().any(|&ti| tri_mat[ti] != tri_mat[first_ti]);
+                let part_seam = keep_parts && vert_tris[vi].iter().any(|&ti| tri_part[ti] != tri_part[first_ti]);
+                if mat_seam || part_seam {
+                    is_mat_seam[vi] = true;
+                }
+            }
         }
     }
 
@@ -958,7 +1134,8 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
                           vert_tris: &[Vec<usize>],
                           quadrics: &[SymMat4],
                           vert_ver: &[u32],
-                          is_b: &[bool]|
+                          is_b: &[bool],
+                          is_ms: &[bool]|
      -> CollapseCandidate {
         let q = quadrics[u].add(&quadrics[v]);
         let mid = (verts[u] + verts[v]) * 0.5;
@@ -998,6 +1175,9 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
         if is_b[u] != is_b[v] {
             cost += 1e3; // strongly discourage collapsing interior onto boundary
         }
+        if is_ms[u] != is_ms[v] {
+            cost += 0.25; // discourage drifting material seams across multi-material parts
+        }
         CollapseCandidate {
             cost,
             u,
@@ -1020,6 +1200,7 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
             &quadrics,
             &vert_ver,
             &is_boundary_vert,
+            &is_mat_seam,
         ));
     }
 
@@ -1096,6 +1277,7 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
         verts[u] = cand.pos;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
         is_boundary_vert[u] = is_boundary_vert[u] || is_boundary_vert[v];
+        is_mat_seam[u] = is_mat_seam[u] || is_mat_seam[v];
         vert_alive[v] = false;
         vert_ver[u] = vert_ver[u].wrapping_add(1);
 
@@ -1141,6 +1323,7 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
                         &quadrics,
                         &vert_ver,
                         &is_boundary_vert,
+                        &is_mat_seam,
                     ));
                 }
             }
@@ -1148,14 +1331,24 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
     }
 
     let mut out_tris = Vec::with_capacity(alive_tris);
+    let mut out_mats = if keep_mats { Vec::with_capacity(alive_tris) } else { Vec::new() };
+    let mut out_parts = if keep_parts { Vec::with_capacity(alive_tris) } else { Vec::new() };
     for (ti, t) in tris.into_iter().enumerate() {
         if tri_alive[ti] {
             out_tris.push(t);
+            if keep_mats {
+                out_mats.push(tri_mat[ti]);
+            }
+            if keep_parts {
+                out_parts.push(tri_part[ti]);
+            }
         }
     }
     mesh.verts = verts;
     mesh.tris = out_tris;
     mesh.uvs.clear(); // UVs should be re-packed after decimation
+    mesh.tri_mat = out_mats;
+    mesh.tri_part = out_parts;
     mesh.colors = colors;
     compact_unused_verts(mesh);
 }

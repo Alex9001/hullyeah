@@ -8,12 +8,12 @@ const TOOLS = {
     {
       name: "eval",
       description:
-        "Run transactional Hullyeah-Pipe v0.3 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts while reporting candidate diagnostics. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Ops: | weld(eps=); | repair_non_manifold(); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | rotate(x=,y=,z=); | reorient(up=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.",
+        "Run Hullyeah-Pipe v0.3 mesh conditioning (Z-up meters; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate,...). Pipe (|): weld(eps=,preserve_parts=), repair_non_manifold(), keep_largest(n,preserve_parts=), prune_small(min_ratio=), fix_normals(), fill_holes(max_edges=), rotate(x=,y=,z=), reorient(up=), align_principal(up=,mode=), flatten_base(tol=,depth=), simplify_planar(angle=,tol=), normalize(height=,center=,ground=), remesh(tris=,iters=), voxel_remesh(res=,smooth=,project=), decimate(tris=), lod(0.5,0.25), uv_pack(angle=,margin=), bake_maps(res=,samples=,ao=sdf), decompose(max_hulls=,concavity=,max_verts=,per_part=), physics(density=,mass=). Asserts: watertight, grounded, stable, self_intersections, components, parts, tris, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.",
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string" },
-          load_path: { type: "string", description: "Optional local .glb/.obj/.stl file to load before running code." },
+          load_path: { type: "string", description: "Optional .glb/.obj/.stl to load first." },
           strict: { type: "boolean", default: true },
         },
         required: ["code"],
@@ -22,12 +22,12 @@ const TOOLS = {
     {
       name: "inspect",
       description:
-        "Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, LODs, collision hulls) without mutating state.",
+        "Inspect mesh topology (WT, B, NM, C, parts, materials, physics, bbox, UV, maps, LODs, hulls).",
       inputSchema: { type: "object", properties: {} },
     },
     {
       name: "tx",
-      description: "O(1) copy-on-write state control: checkpoint, rollback, undo, or reset.",
+      description: "O(1) CoW state control: checkpoint, rollback, undo, reset.",
       inputSchema: {
         type: "object",
         properties: {
@@ -40,13 +40,13 @@ const TOOLS = {
     {
       name: "export",
       description:
-        "Export conditioned asset to .glb (embedded baked PBR + LODs + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao/albedo PNG.",
+        "Export .glb (multi-part+PBR/ORM+LODs+UCX_*), .obj, .stl, .usda, .tscn, .xml (MJCF), .urdf, .svg, 4-view .png, or normal/ao/orm/albedo PNG.",
       inputSchema: {
         type: "object",
         properties: {
           path: { type: "string" },
           include_hulls: { type: "boolean", default: true },
-          map: { type: "string", enum: ["studio", "normal", "ao", "albedo"] },
+          map: { type: "string", enum: ["studio", "normal", "ao", "orm", "albedo"] },
         },
         required: ["path"],
       },
@@ -93,6 +93,7 @@ rl.on("line", (line) => {
         if (fmt === "png") {
           if (a.map === "normal" || lower.endsWith("_normal.png") || lower.endsWith("normal.png")) fmt = "normal_png";
           else if (a.map === "ao" || lower.endsWith("_ao.png") || lower.endsWith("ao.png")) fmt = "ao_png";
+          else if (a.map === "orm" || lower.endsWith("_orm.png") || lower.endsWith("orm.png")) fmt = "orm_png";
           else if (a.map === "albedo" || lower.endsWith("_albedo.png") || lower.endsWith("albedo.png")) fmt = "albedo_png";
         }
         const bytes = session.exportBytes(fmt, { includeHulls: a.include_hulls ?? true });

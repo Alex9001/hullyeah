@@ -3,13 +3,14 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use hullyeah_core::io::{
-    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_normal_png,
-    export_obj, export_stl_binary, export_studio_png, export_svg_sheet, export_usda,
+    export_albedo_png, export_ao_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
+    export_normal_png, export_obj, export_orm_png, export_stl_binary, export_studio_png,
+    export_svg_sheet, export_urdf, export_usda,
 };
 use hullyeah_lang::Session;
 
 /// Compact 4-tool MCP schema strictly < 650 o200k tokens total (100% parity with `bin/hullyeah-mcp.mjs`).
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run transactional Hullyeah-Pipe v0.3 mesh conditioning code (Z-up meters). Strict mode auto-rolls back failed contracts while reporting candidate diagnostics. Sources: load(path); scan_fixture(statue|arch|chair|rock|crate,subdiv=,noise=,holes=,floaters=,flip=,scale=). Ops: | weld(eps=); | repair_non_manifold(); | keep_largest(n); | prune_small(min_ratio=); | fix_normals(); | fill_holes(max_edges=); | rotate(x=,y=,z=); | reorient(up=); | normalize(height=,center=,ground=); | remesh(tris=,iters=); | decimate(tris=); | lod(0.5,0.25); | uv_pack(angle=,margin=); | bake_maps(res=256,samples=16,ao=sdf); | decompose(max_hulls=,concavity=,max_verts=). Asserts (standalone or piped): assert watertight; grounded; components==1; tris<=N; hulls<=K; concavity<=R; uv_coverage>=R; texel_cv<=R; mean_ao>=R.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional local .glb/.obj/.stl file to load before running code."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect current mesh topology (WT, B, NM, C, volume, bbox, UV coverage/texel_cv, baked maps, LODs, collision hulls) without mutating state.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) copy-on-write state control: checkpoint, rollback, undo, or reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export conditioned asset to .glb (embedded baked PBR + LODs + UCX_* hulls), .obj, .stl, .usda, .tscn, .svg, 4-view .png, or baked normal/ao/albedo PNG.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","normal","ao","albedo"]}},"required":["path"]}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Run Hullyeah-Pipe v0.3 mesh conditioning (Z-up meters; strict rolls back failed asserts). Sources: load(path), scan_fixture(statue|arch|chair|rock|crate,...). Pipe (|): weld(eps=,preserve_parts=), repair_non_manifold(), keep_largest(n,preserve_parts=), prune_small(min_ratio=), fix_normals(), fill_holes(max_edges=), rotate(x=,y=,z=), reorient(up=), align_principal(up=,mode=), flatten_base(tol=,depth=), simplify_planar(angle=,tol=), normalize(height=,center=,ground=), remesh(tris=,iters=), voxel_remesh(res=,smooth=,project=), decimate(tris=), lod(0.5,0.25), uv_pack(angle=,margin=), bake_maps(res=,samples=,ao=sdf), decompose(max_hulls=,concavity=,max_verts=,per_part=), physics(density=,mass=). Asserts: watertight, grounded, stable, self_intersections, components, parts, tris, hulls, concavity, uv_coverage, texel_cv, mean_ao, mass, support_margin.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"load_path":{"type":"string","description":"Optional .glb/.obj/.stl to load first."},"strict":{"type":"boolean","default":true}},"required":["code"]}},{"name":"inspect","description":"Inspect mesh topology (WT, B, NM, C, parts, materials, physics, bbox, UV, maps, LODs, hulls).","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"O(1) CoW state control: checkpoint, rollback, undo, reset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export .glb (multi-part+PBR/ORM+LODs+UCX_*), .obj, .stl, .usda, .tscn, .xml (MJCF), .urdf, .svg, 4-view .png, or normal/ao/orm/albedo PNG.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"include_hulls":{"type":"boolean","default":true},"map":{"type":"string","enum":["studio","normal","ao","orm","albedo"]}},"required":["path"]}}]}"#;
 
 fn main() {
     let stdin = io::stdin();
@@ -104,6 +105,14 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
                 let s = export_godot_tscn(&session.asset);
                 let n = s.len();
                 fs::write(path, s).map(|_| n).map_err(|e| e.to_string())
+            } else if lower.ends_with(".xml") || lower.ends_with(".mjcf") {
+                let s = export_mujoco_mjcf(&session.asset);
+                let n = s.len();
+                fs::write(path, s).map(|_| n).map_err(|e| e.to_string())
+            } else if lower.ends_with(".urdf") {
+                let s = export_urdf(&session.asset, "");
+                let n = s.len();
+                fs::write(path, s).map(|_| n).map_err(|e| e.to_string())
             } else if lower.ends_with(".svg") {
                 let s = export_svg_sheet(&session.asset);
                 let n = s.len();
@@ -113,9 +122,11 @@ fn handle_tool(session: &mut Session, name: &str, args: Option<&JsonVal>) -> (St
                 let bytes_res = match map_kind {
                     "normal" => export_normal_png(&session.asset),
                     "ao" => export_ao_png(&session.asset),
+                    "orm" => export_orm_png(&session.asset),
                     "albedo" => export_albedo_png(&session.asset),
                     _ if lower.ends_with("_normal.png") || lower.ends_with("normal.png") => export_normal_png(&session.asset),
                     _ if lower.ends_with("_ao.png") || lower.ends_with("ao.png") => export_ao_png(&session.asset),
+                    _ if lower.ends_with("_orm.png") || lower.ends_with("orm.png") => export_orm_png(&session.asset),
                     _ if lower.ends_with("_albedo.png") || lower.ends_with("albedo.png") => export_albedo_png(&session.asset),
                     _ => Ok(export_studio_png(&session.asset, 760, 560)),
                 };

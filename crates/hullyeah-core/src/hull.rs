@@ -249,6 +249,7 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
 
     Some(ConvexHull {
         name: name.into(),
+        part_name: None,
         verts: h_verts,
         tris: h_tris,
         volume: vol,
@@ -688,6 +689,94 @@ pub fn decompose_convex_hulls(
         hulls,
         total_hull_volume,
         mesh_volume: mesh_vol,
+        concavity_ratio,
+        max_verts_per_hull: max_v,
+    }
+}
+
+/// Multi-part / articulated convex hull decomposition: decomposes each named sub-part in `mesh`
+/// independently so moving parts (lids, doors, linkages, bolts) never get fused into shared hulls.
+/// Names hulls `UCX_<part_name>_01..` and populates `ConvexHull::part_name`.
+pub fn decompose_convex_hulls_per_part(
+    mesh: &Mesh,
+    max_hulls_total: usize,
+    max_concavity: f64,
+    max_verts_per_hull: usize,
+) -> HullReport {
+    let part_ids = mesh.used_part_ids();
+    if part_ids.len() <= 1 {
+        return decompose_convex_hulls(mesh, max_hulls_total, max_concavity, max_verts_per_hull);
+    }
+
+    let n_parts = part_ids.len();
+    let total_budget = max_hulls_total.max(n_parts);
+
+    // Extract each sub-part and estimate its single-hull concavity gap to allocate extra hulls smartly
+    let mut sub_meshes: Vec<(String, Mesh, f64)> = Vec::with_capacity(n_parts);
+    let mut total_gap = 0.0_f64;
+    let mut total_mesh_vol = 0.0_f64;
+    for pid in part_ids {
+        let sub = mesh.extract_part_mesh(pid);
+        if sub.tris.len() < 4 {
+            continue;
+        }
+        let mvol = sub.signed_volume().abs().max(1e-9);
+        let hvol = compute_convex_hull(&sub.verts, max_verts_per_hull, "probe")
+            .map(|h| h.volume)
+            .unwrap_or(mvol);
+        let gap = (hvol - mvol).max(0.0);
+        total_gap += gap;
+        total_mesh_vol += mvol;
+        sub_meshes.push((sub.name.clone(), sub, gap));
+    }
+
+    if sub_meshes.is_empty() {
+        return decompose_convex_hulls(mesh, max_hulls_total, max_concavity, max_verts_per_hull);
+    }
+
+    // Allocate 1 base hull per part + distribute remaining budget proportionally to concavity gap
+    let extra = total_budget.saturating_sub(sub_meshes.len());
+    let mut budgets: Vec<usize> = vec![1; sub_meshes.len()];
+    if extra > 0 && total_gap > 1e-9 {
+        let mut assigned = 0usize;
+        let mut remainders: Vec<(usize, f64)> = Vec::with_capacity(sub_meshes.len());
+        for (i, (_, _, gap)) in sub_meshes.iter().enumerate() {
+            let exact = (extra as f64) * (*gap / total_gap);
+            let floor_v = exact.floor() as usize;
+            budgets[i] += floor_v;
+            assigned += floor_v;
+            remainders.push((i, exact - floor_v as f64));
+        }
+        remainders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for &(i, _) in remainders.iter().take(extra.saturating_sub(assigned)) {
+            budgets[i] += 1;
+        }
+    }
+
+    let mut all_hulls = Vec::new();
+    let mut total_hull_volume = 0.0_f64;
+    let mut max_v = 0usize;
+
+    for ((pname, sub, _), budget) in sub_meshes.into_iter().zip(budgets.into_iter()) {
+        let hr = decompose_convex_hulls(&sub, budget, max_concavity, max_verts_per_hull);
+        for mut h in hr.hulls {
+            h.part_name = Some(pname.clone());
+            total_hull_volume += h.volume;
+            max_v = max_v.max(h.verts.len());
+            all_hulls.push(h);
+        }
+    }
+
+    let concavity_ratio = if total_hull_volume > 1e-9 && total_mesh_vol > 1e-9 {
+        ((total_hull_volume - total_mesh_vol) / total_hull_volume).max(0.0)
+    } else {
+        0.0
+    };
+
+    HullReport {
+        hulls: all_hulls,
+        total_hull_volume,
+        mesh_volume: total_mesh_vol,
         concavity_ratio,
         max_verts_per_hull: max_v,
     }

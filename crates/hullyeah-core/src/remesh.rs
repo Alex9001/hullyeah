@@ -61,8 +61,12 @@ fn split_long_edges(mesh: &mut Mesh, max_len: f64, tri_cap: usize) {
     long_edges.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Track touched faces in this sweep so each face is split at most once per pass (preserves manifoldness!)
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
     let mut touched = vec![false; mesh.tris.len()];
     let mut additions: Vec<[usize; 3]> = Vec::new();
+    let mut add_mats: Vec<u16> = Vec::new();
+    let mut add_parts: Vec<u16> = Vec::new();
 
     for ((u, v), _) in long_edges {
         if mesh.tris.len() + additions.len() >= tri_cap {
@@ -96,11 +100,25 @@ fn split_long_edges(mesh: &mut Mesh, max_len: f64, tri_cap: usize) {
         mesh.tris[f1] = t1a;
         additions.push(t0b);
         additions.push(t1b);
+        if keep_mats {
+            add_mats.push(mesh.tri_mat[f0]);
+            add_mats.push(mesh.tri_mat[f1]);
+        }
+        if keep_parts {
+            add_parts.push(mesh.tri_part[f0]);
+            add_parts.push(mesh.tri_part[f1]);
+        }
         touched[f0] = true;
         touched[f1] = true;
     }
 
     mesh.tris.extend(additions);
+    if keep_mats {
+        mesh.tri_mat.extend(add_mats);
+    }
+    if keep_parts {
+        mesh.tri_part.extend(add_parts);
+    }
 }
 
 fn collapse_short_edges(mesh: &mut Mesh, min_len: f64, min_tris: usize) {
@@ -117,6 +135,8 @@ fn collapse_short_edges(mesh: &mut Mesh, min_len: f64, min_tris: usize) {
         v_faces[t[2]].push(fi);
     }
 
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
     let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(mesh.tris.len() * 2);
     for &t in &mesh.tris {
@@ -148,6 +168,12 @@ fn collapse_short_edges(mesh: &mut Mesh, min_len: f64, min_tris: usize) {
         let fv: Vec<usize> = v_faces[v].iter().copied().filter(|&f| f_alive[f]).collect();
         let shared: Vec<usize> = fu.iter().copied().filter(|f| fv.contains(f)).collect();
         if shared.len() != 2 {
+            continue;
+        }
+        // Protect multi-material & multi-part seam edges from collapsing across different materials/parts
+        if (keep_mats && mesh.tri_mat[shared[0]] != mesh.tri_mat[shared[1]])
+            || (keep_parts && mesh.tri_part[shared[0]] != mesh.tri_part[shared[1]])
+        {
             continue;
         }
 
@@ -232,9 +258,27 @@ fn collapse_short_edges(mesh: &mut Mesh, min_len: f64, min_tris: usize) {
         .enumerate()
         .filter_map(|(i, &t)| if f_alive[i] { Some(t) } else { None })
         .collect();
+    if keep_mats {
+        mesh.tri_mat = mesh
+            .tri_mat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| if f_alive[i] { Some(m) } else { None })
+            .collect();
+    }
+    if keep_parts {
+        mesh.tri_part = mesh
+            .tri_part
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| if f_alive[i] { Some(p) } else { None })
+            .collect();
+    }
 }
 
 fn flip_for_valence(mesh: &mut Mesh) {
+    let keep_mats = mesh.has_materials();
+    let keep_parts = mesh.has_parts();
     let n_v = mesh.verts.len();
     let mut deg: Vec<isize> = vec![0; n_v];
     let mut edge_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(mesh.tris.len() * 2);
@@ -260,6 +304,12 @@ fn flip_for_valence(mesh: &mut Mesh) {
         let f0 = fs[0];
         let f1 = fs[1];
         if touched[f0] || touched[f1] { continue; }
+        // Never flip edges separating different PBR materials or named assembly parts
+        if (keep_mats && mesh.tri_mat[f0] != mesh.tri_mat[f1])
+            || (keep_parts && mesh.tri_part[f0] != mesh.tri_part[f1])
+        {
+            continue;
+        }
 
         let t0 = mesh.tris[f0];
         let t1 = mesh.tris[f1];

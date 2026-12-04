@@ -289,8 +289,13 @@ pub fn bake_pbr_maps_with_mode(
     // Shared area-weighted per-seam-vertex tangent basis (identical to glTF TANGENT VEC4 export!)
     let corner_tangents = compute_seam_tangents(&low.verts, &low.tris, &low.uvs, &low_vnorms);
 
-    // Enable albedo transfer baking whenever `high` carries an albedo texture + UVs or vertex colors
-    let bake_albedo = (high.albedo_tex.is_some() && high.has_uvs()) || high.has_colors();
+    // Enable albedo baking whenever `high` has per-material/mesh albedo textures + UVs, vertex colors,
+    // or >1 distinct PBR material (collapsing multi-material Forma assemblies into 1 draw call!).
+    let has_mat_tex = high.materials.iter().any(|m| m.albedo_tex.is_some());
+    let has_multi_mat = high.used_material_count() > 1;
+    let bake_albedo = ((high.albedo_tex.is_some() || has_mat_tex) && high.has_uvs())
+        || high.has_colors()
+        || has_multi_mat;
     let mut albedo_rgb = if bake_albedo {
         let mut buf = vec![0u8; w * h * 3];
         for p in buf.chunks_exact_mut(3) {
@@ -302,6 +307,14 @@ pub fn bake_pbr_maps_with_mode(
     } else {
         None
     };
+
+    // Always bake glTF 2.0 Packed ORM map (`R = AO`, `G = Roughness`, `B = Metallic`)
+    let mut orm_rgb = vec![0u8; w * h * 3];
+    for p in orm_rgb.chunks_exact_mut(3) {
+        p[0] = 255;
+        p[1] = 153; // default roughness 0.6
+        p[2] = 26;  // default metallic 0.1
+    }
 
     // Hemisphere directions are only needed for brute-force Raytrace mode; FastSdf uses zero-ray int8 Multi-Cone SDF-AO!
     let hemi_dirs = if ao_mode == AoMode::Raytrace {
@@ -442,6 +455,20 @@ pub fn bake_pbr_maps_with_mode(
                 ao_rgb[idx * 3 + 1] = ao_u8;
                 ao_rgb[idx * 3 + 2] = ao_u8;
 
+                // Packed glTF 2.0 ORM: R = AO, G = Roughness, B = Metallic
+                let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
+                    high.tri_material(hi_ti)
+                        .map(|m| (m.roughness as f64, m.metallic as f64))
+                        .unwrap_or((0.6, 0.1))
+                } else {
+                    low.tri_material(ti)
+                        .map(|m| (m.roughness as f64, m.metallic as f64))
+                        .unwrap_or((0.6, 0.1))
+                };
+                orm_rgb[idx * 3] = ao_u8;
+                orm_rgb[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
+                orm_rgb[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
+
                 if !mask[idx] {
                     mask[idx] = true;
                     baked_texels += 1;
@@ -453,10 +480,20 @@ pub fn bake_pbr_maps_with_mode(
     }
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
-    dilate_gutter(&mut norm_rgb, &mut ao_rgb, albedo_rgb.as_deref_mut(), &mut mask, w, h, 8);
+    dilate_gutter(
+        &mut norm_rgb,
+        &mut ao_rgb,
+        &mut orm_rgb,
+        albedo_rgb.as_deref_mut(),
+        &mut mask,
+        w,
+        h,
+        8,
+    );
 
     let normal_png = encode_png(res, res, &norm_rgb);
     let ao_png = encode_png(res, res, &ao_rgb);
+    let orm_png = Some(encode_png(res, res, &orm_rgb));
     let albedo_png = albedo_rgb.as_ref().map(|buf| encode_png(res, res, buf));
     let denom_t = baked_texels.max(1) as f64;
 
@@ -469,6 +506,7 @@ pub fn bake_pbr_maps_with_mode(
         normal_png,
         ao_png,
         albedo_png,
+        orm_png,
     })
 }
 
@@ -492,15 +530,45 @@ fn project_to_high_bary(
     (pos, n_low, None)
 }
 
+/// IEC 61966-2-1 linear RGB -> sRGB conversion (for glTF `baseColorFactor` -> sRGB PNG texels).
+#[inline]
+pub(crate) fn linear_to_srgb(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// IEC 61966-2-1 sRGB -> linear RGB conversion.
+#[inline]
+pub(crate) fn srgb_to_linear(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Sample sRGB albedo at `(tri_idx, bary)` on `high`, combining per-material `baseColorFactor`
+/// (linear), per-material or mesh-level `baseColorTexture` (sRGB), and optional `COLOR_0`.
 fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
-    let mut col = [1.0, 1.0, 1.0];
-    let mut has_any = false;
-    if let Some(ref tex) = high.albedo_tex {
+    let mat = high.tri_material(tri_idx);
+    let mut lin = mat
+        .map(|m| [m.base_color[0] as f64, m.base_color[1] as f64, m.base_color[2] as f64])
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let mut has_any = mat.is_some();
+
+    let tex_opt = mat.and_then(|m| m.albedo_tex.as_ref()).or(high.albedo_tex.as_ref());
+    if let Some(tex) = tex_opt {
         if let Some(uv3) = high.uvs.get(tri_idx) {
             let u = uv3[0].x * bary[0] + uv3[1].x * bary[1] + uv3[2].x * bary[2];
             let v_obj = uv3[0].y * bary[0] + uv3[1].y * bary[1] + uv3[2].y * bary[2];
             let s = tex.sample_bilinear(u, 1.0 - v_obj);
-            col = [s[0], s[1], s[2]];
+            let tl = [srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2])];
+            lin = [lin[0] * tl[0], lin[1] * tl[1], lin[2] * tl[2]];
             has_any = true;
         }
     }
@@ -514,15 +582,15 @@ fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
                 c0[1] as f64 * bary[0] + c1[1] as f64 * bary[1] + c2[1] as f64 * bary[2],
                 c0[2] as f64 * bary[0] + c1[2] as f64 * bary[1] + c2[2] as f64 * bary[2],
             ];
-            if has_any {
-                col = [col[0] * vc[0], col[1] * vc[1], col[2] * vc[2]];
-            } else {
-                col = vc;
-                has_any = true;
-            }
+            lin = [lin[0] * vc[0], lin[1] * vc[1], lin[2] * vc[2]];
+            has_any = true;
         }
     }
-    if has_any { col } else { [0.74, 0.78, 0.84] }
+    if has_any {
+        [linear_to_srgb(lin[0]), linear_to_srgb(lin[1]), linear_to_srgb(lin[2])]
+    } else {
+        [0.74, 0.78, 0.84]
+    }
 }
 
 /// Compute area-weighted per-seam-vertex orthonormal tangent frames `(tangent, handedness)`
@@ -628,6 +696,7 @@ fn fibonacci_cosine_hemisphere(n: usize) -> Vec<Vec3> {
 fn dilate_gutter(
     norm: &mut [u8],
     ao: &mut [u8],
+    orm: &mut [u8],
     mut albedo: Option<&mut [u8]>,
     mask: &mut [bool],
     w: usize,
@@ -636,6 +705,7 @@ fn dilate_gutter(
 ) {
     let mut next_norm = norm.to_vec();
     let mut next_ao = ao.to_vec();
+    let mut next_orm = orm.to_vec();
     let mut next_alb = albedo.as_deref().map(|a| a.to_vec());
     let mut next_mask = mask.to_vec();
 
@@ -651,6 +721,9 @@ fn dilate_gutter(
                 let mut ng = 0u32;
                 let mut nb = 0u32;
                 let mut ar = 0u32;
+                let mut or_r = 0u32;
+                let mut or_g = 0u32;
+                let mut or_b = 0u32;
                 let mut cr = 0u32;
                 let mut cg = 0u32;
                 let mut cb = 0u32;
@@ -668,6 +741,9 @@ fn dilate_gutter(
                             ng += norm[nidx * 3 + 1] as u32;
                             nb += norm[nidx * 3 + 2] as u32;
                             ar += ao[nidx * 3] as u32;
+                            or_r += orm[nidx * 3] as u32;
+                            or_g += orm[nidx * 3 + 1] as u32;
+                            or_b += orm[nidx * 3 + 2] as u32;
                             if let Some(ref alb) = albedo {
                                 cr += alb[nidx * 3] as u32;
                                 cg += alb[nidx * 3 + 1] as u32;
@@ -685,6 +761,9 @@ fn dilate_gutter(
                     next_ao[idx * 3] = av;
                     next_ao[idx * 3 + 1] = av;
                     next_ao[idx * 3 + 2] = av;
+                    next_orm[idx * 3] = (or_r / cnt) as u8;
+                    next_orm[idx * 3 + 1] = (or_g / cnt) as u8;
+                    next_orm[idx * 3 + 2] = (or_b / cnt) as u8;
                     if let Some(ref mut nalb) = next_alb {
                         nalb[idx * 3] = (cr / cnt) as u8;
                         nalb[idx * 3 + 1] = (cg / cnt) as u8;
@@ -697,6 +776,7 @@ fn dilate_gutter(
         }
         norm.copy_from_slice(&next_norm);
         ao.copy_from_slice(&next_ao);
+        orm.copy_from_slice(&next_orm);
         if let (Some(ref mut alb), Some(ref nalb)) = (&mut albedo, &next_alb) {
             alb.copy_from_slice(nalb);
         }

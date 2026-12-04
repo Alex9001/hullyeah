@@ -1,17 +1,69 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
-use crate::bake::compute_seam_tangents;
+use crate::bake::{compute_seam_tangents, linear_to_srgb};
 use crate::math::{Mat4, Vec2, Vec3};
-use crate::mesh::{AssetState, Mesh};
+use crate::mesh::{AssetState, Mesh, PbrMaterial, Texture2D};
+use crate::physics::{compute_physics_report, BodyInertia};
 use crate::png::{decode_png, encode_png_rgb};
 
-/// Parse Wavefront `.obj` (supports `v`, `vt`, `f v`, `f v/vt`, `f v/vt/vn`, `f v//vn`, n-gon fan triangulation, negative indices).
+/// Auto-detect input mesh format (`"glb"`, `"stl"`, or `"obj"`) from raw bytes / magic headers.
+/// Enables zero-flag Unix stdin streaming (`forma ... | hullyeah eval --in - ...`).
+pub fn detect_mesh_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
+        return Some("glb");
+    }
+    // Check ASCII STL or OBJ if prefix is UTF-8
+    let prefix = &bytes[..bytes.len().min(2048)];
+    if let Ok(s) = std::str::from_utf8(prefix) {
+        let trimmed = s.trim_start();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("solid") {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("facet") || lower.contains("vertex") || lower.contains("endsolid") {
+                return Some("stl");
+            }
+        }
+        // Check for Wavefront OBJ lines (`v `, `vn `, `vt `, `f `, `o `, `g `, `mtllib `)
+        for line in trimmed.lines().take(64) {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            if l.starts_with("v ")
+                || l.starts_with("vn ")
+                || l.starts_with("vt ")
+                || l.starts_with("f ")
+                || l.starts_with("o ")
+                || l.starts_with("g ")
+                || l.starts_with("mtllib ")
+                || l.starts_with("usemtl ")
+            {
+                return Some("obj");
+            }
+        }
+    }
+    // Check binary STL: 80-byte header + u32 triangle count + count*50 bytes
+    if bytes.len() >= 84 {
+        let n = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        if let Some(expected) = n.checked_mul(50).and_then(|b| b.checked_add(84)) {
+            if expected == bytes.len() {
+                return Some("stl");
+            }
+        }
+    }
+    None
+}
+
+/// Parse Wavefront `.obj` (supports `v`, `vt`, `o`/`g` named sub-parts, `f v`, `f v/vt`, `f v/vt/vn`, `f v//vn`, n-gon fan triangulation, negative indices).
 pub fn parse_obj(src: &str, name: impl Into<String>) -> Result<Mesh, String> {
     let mut mesh = Mesh::new(name);
     let mut vts: Vec<Vec2> = Vec::new();
     let mut tri_uvs: Vec<[Vec2; 3]> = Vec::new();
     let mut all_have_uv = true;
+    let mut part_names: Vec<String> = Vec::new();
+    let mut part_idx_map: BTreeMap<String, u16> = BTreeMap::new();
+    let mut cur_part: Option<u16> = None;
+    let mut tri_parts: Vec<u16> = Vec::new();
 
     for line in src.lines() {
         let t = line.trim();
@@ -20,6 +72,16 @@ pub fn parse_obj(src: &str, name: impl Into<String>) -> Result<Mesh, String> {
         }
         let mut parts = t.split_whitespace();
         match parts.next() {
+            Some("o") | Some("g") => {
+                if let Some(pname) = parts.next() {
+                    let pid = *part_idx_map.entry(pname.to_string()).or_insert_with(|| {
+                        let id = part_names.len() as u16;
+                        part_names.push(pname.to_string());
+                        id
+                    });
+                    cur_part = Some(pid);
+                }
+            }
             Some("v") => {
                 let x: f64 = parts.next().and_then(|s| s.parse().ok()).ok_or("invalid OBJ vertex x")?;
                 let y: f64 = parts.next().and_then(|s| s.parse().ok()).ok_or("invalid OBJ vertex y")?;
@@ -64,11 +126,19 @@ pub fn parse_obj(src: &str, name: impl Into<String>) -> Result<Mesh, String> {
                     }
                 }
                 if idxs.len() >= 3 {
+                    let pid = cur_part.unwrap_or_else(|| {
+                        if part_names.is_empty() {
+                            part_names.push(mesh.name.clone());
+                            part_idx_map.insert(mesh.name.clone(), 0);
+                        }
+                        0
+                    });
                     for k in 1..(idxs.len() - 1) {
                         let a = idxs[0];
                         let b = idxs[k];
                         let c = idxs[k + 1];
                         mesh.tris.push([a.0, b.0, c.0]);
+                        tri_parts.push(pid);
                         match (a.1, b.1, c.1) {
                             (Some(u0), Some(u1), Some(u2)) => tri_uvs.push([u0, u1, u2]),
                             _ => {
@@ -87,6 +157,10 @@ pub fn parse_obj(src: &str, name: impl Into<String>) -> Result<Mesh, String> {
     }
     if all_have_uv && tri_uvs.len() == mesh.tris.len() {
         mesh.uvs = tri_uvs;
+    }
+    if part_names.len() > 1 && tri_parts.len() == mesh.tris.len() {
+        mesh.part_names = part_names;
+        mesh.tri_part = tri_parts;
     }
     Ok(mesh)
 }
@@ -319,8 +393,22 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         Ok(out)
     };
 
-    // Build list of `(mesh_idx, world_transform)` by traversing the scene graph (or fallback to all meshes)
-    let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
+    // Build list of `(mesh_idx, world_transform, part_name)` by traversing the scene graph (or fallback to all meshes)
+    let mut mesh_instances: Vec<(usize, Mat4, String)> = Vec::new();
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut alloc_part_name = |raw: Option<&str>, fallback_idx: usize| -> String {
+        let base = raw
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| format!("part_{fallback_idx}"));
+        let cnt = name_counts.entry(base.clone()).or_insert(0);
+        *cnt += 1;
+        if *cnt == 1 {
+            base
+        } else {
+            format!("{base}_{}", *cnt)
+        }
+    };
     if let Some(nodes) = root.get("nodes").and_then(|v| v.as_arr()) {
         let node_local = |node: &JVal| -> Mat4 {
             if let Some(mat_arr) = node.get("matrix").and_then(|v| v.as_arr()) {
@@ -398,7 +486,12 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
             let Some(node) = nodes.get(ni) else { continue };
             let world = parent_m.mul(&node_local(node));
             if let Some(mi) = node.get("mesh").and_then(|v| v.as_usize()) {
-                mesh_instances.push((mi, world));
+                let raw_name = node
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| meshes.get(mi).and_then(|m| m.get("name")).and_then(|v| v.as_str()));
+                let pname = alloc_part_name(raw_name, mesh_instances.len());
+                mesh_instances.push((mi, world, pname));
             }
             if let Some(children) = node.get("children").and_then(|v| v.as_arr()) {
                 for c in children.iter().rev() {
@@ -411,19 +504,123 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     }
     if mesh_instances.is_empty() {
         for mi in 0..meshes.len() {
-            mesh_instances.push((mi, Mat4::IDENTITY));
+            let raw_name = meshes.get(mi).and_then(|m| m.get("name")).and_then(|v| v.as_str());
+            let pname = alloc_part_name(raw_name, mi);
+            mesh_instances.push((mi, Mat4::IDENTITY, pname));
         }
     }
 
     let mut mesh = Mesh::new(name);
     let mut all_have_uv = true;
     let mut all_have_color = true;
-    let mut first_mat_idx: Option<usize> = None;
 
-    for (mi, world) in mesh_instances {
+    // Decode all PBR materials from glTF `materials[]` (preserving baseColorFactor, metallic,
+    // roughness, emissive, names, and per-material embedded PNG baseColorTextures).
+    let mut decoded_imgs: BTreeMap<usize, Arc<Texture2D>> = BTreeMap::new();
+    let textures_arr = root.get("textures").and_then(|v| v.as_arr());
+    let images_arr = root.get("images").and_then(|v| v.as_arr());
+    let mut parsed_mats: Vec<PbrMaterial> = Vec::new();
+    if let Some(mats_arr) = root.get("materials").and_then(|v| v.as_arr()) {
+        for (mi, jm) in mats_arr.iter().enumerate() {
+            let mname = jm
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("mat_{mi}"));
+            let pbr = jm.get("pbrMetallicRoughness");
+            let mut albedo_tex: Option<Arc<Texture2D>> = None;
+            if let Some(tex_idx) = pbr
+                .and_then(|p| p.get("baseColorTexture"))
+                .and_then(|t| t.get("index"))
+                .and_then(|v| v.as_usize())
+            {
+                if let Some(img_idx) = textures_arr
+                    .and_then(|ts| ts.get(tex_idx))
+                    .and_then(|t| t.get("source"))
+                    .and_then(|v| v.as_usize())
+                {
+                    if let Some(cached) = decoded_imgs.get(&img_idx) {
+                        albedo_tex = Some(Arc::clone(cached));
+                    } else if let Some(bv_idx) = images_arr
+                        .and_then(|is| is.get(img_idx))
+                        .and_then(|img| img.get("bufferView"))
+                        .and_then(|v| v.as_usize())
+                    {
+                        if let Some(bv) = buffer_views.get(bv_idx) {
+                            let b_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
+                            let b_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
+                            if b_off.checked_add(b_len).map_or(false, |end| end <= bin.len()) {
+                                if let Ok(tex) = decode_png(&bin[b_off..b_off + b_len]) {
+                                    let arc = Arc::new(tex);
+                                    decoded_imgs.insert(img_idx, Arc::clone(&arc));
+                                    albedo_tex = Some(arc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let base_color = pbr
+                .and_then(|p| p.get("baseColorFactor"))
+                .and_then(|v| v.as_arr())
+                .map(|a| {
+                    [
+                        a.first().and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                        a.get(1).and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                        a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                        a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                    ]
+                })
+                .unwrap_or_else(|| {
+                    if albedo_tex.is_some() {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        [0.74, 0.78, 0.84, 1.0]
+                    }
+                });
+            let metallic = pbr
+                .and_then(|p| p.get("metallicFactor"))
+                .and_then(|v| v.as_f64())
+                .map(|v| v.clamp(0.0, 1.0) as f32)
+                .unwrap_or(if pbr.is_some() { 1.0 } else { 0.1 });
+            let roughness = pbr
+                .and_then(|p| p.get("roughnessFactor"))
+                .and_then(|v| v.as_f64())
+                .map(|v| v.clamp(0.0, 1.0) as f32)
+                .unwrap_or(if pbr.is_some() { 1.0 } else { 0.6 });
+            let emissive = jm
+                .get("emissiveFactor")
+                .and_then(|v| v.as_arr())
+                .map(|a| {
+                    [
+                        a.first().and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                        a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                        a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            parsed_mats.push(PbrMaterial {
+                name: mname,
+                base_color,
+                metallic,
+                roughness,
+                emissive,
+                albedo_tex,
+            });
+        }
+    }
+    let mut fallback_mat_slot: Option<u16> = None;
+    let mut any_prim_mat = false;
+    let multi_part_scene = mesh_instances.len() > 1;
+    let mut parsed_parts: Vec<String> = Vec::new();
+
+    for (mi, world, pname) in mesh_instances {
         let Some(m) = meshes.get(mi) else { continue };
         let Some(prims) = m.get("primitives").and_then(|v| v.as_arr()) else { continue };
         let mirrored = world.det3() < 0.0;
+        let part_id = parsed_parts.len() as u16;
+        let tri_start = mesh.tris.len();
 
         for prim in prims {
             let mode = prim.get("mode").and_then(|v| v.as_usize()).unwrap_or(4);
@@ -434,9 +631,22 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
             let Some(pos_idx) = attrs.get("POSITION").and_then(|v| v.as_usize()) else {
                 continue;
             };
-            if first_mat_idx.is_none() {
-                first_mat_idx = prim.get("material").and_then(|v| v.as_usize());
-            }
+            let prim_mat_id: u16 = match prim.get("material").and_then(|v| v.as_usize()) {
+                Some(idx) if idx < parsed_mats.len() => {
+                    any_prim_mat = true;
+                    idx as u16
+                }
+                _ => {
+                    if let Some(slot) = fallback_mat_slot {
+                        slot
+                    } else {
+                        let slot = parsed_mats.len() as u16;
+                        parsed_mats.push(PbrMaterial::default());
+                        fallback_mat_slot = Some(slot);
+                        slot
+                    }
+                }
+            };
 
             let raw_verts = read_accessor_vec3(pos_idx)?;
             let v_count = raw_verts.len();
@@ -484,6 +694,10 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 }
                 let (i0, i1, i2) = if mirrored { (a, c, b) } else { (a, b, c) };
                 mesh.tris.push([base + i0, base + i1, base + i2]);
+                mesh.tri_mat.push(prim_mat_id);
+                if multi_part_scene {
+                    mesh.tri_part.push(part_id);
+                }
                 if let Some(ref uvs) = prim_uvs {
                     mesh.uvs.push([uvs[i0], uvs[i1], uvs[i2]]);
                 } else {
@@ -519,6 +733,9 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
                 _ => {}
             }
         }
+        if multi_part_scene && mesh.tris.len() > tri_start {
+            parsed_parts.push(pname);
+        }
     }
 
     if !all_have_uv {
@@ -528,43 +745,17 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
         mesh.colors.clear();
     }
 
-    // Load embedded PNG baseColorTexture from first material if present
-    if let Some(mat_idx) = first_mat_idx {
-        if let Some(tex_idx) = root
-            .get("materials")
-            .and_then(|v| v.as_arr())
-            .and_then(|ms| ms.get(mat_idx))
-            .and_then(|m| m.get("pbrMetallicRoughness"))
-            .and_then(|p| p.get("baseColorTexture"))
-            .and_then(|t| t.get("index"))
-            .and_then(|v| v.as_usize())
-        {
-            if let Some(img_idx) = root
-                .get("textures")
-                .and_then(|v| v.as_arr())
-                .and_then(|ts| ts.get(tex_idx))
-                .and_then(|t| t.get("source"))
-                .and_then(|v| v.as_usize())
-            {
-                if let Some(img) = root
-                    .get("images")
-                    .and_then(|v| v.as_arr())
-                    .and_then(|is| is.get(img_idx))
-                {
-                    if let Some(bv_idx) = img.get("bufferView").and_then(|v| v.as_usize()) {
-                        if let Some(bv) = buffer_views.get(bv_idx) {
-                            let b_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-                            let b_len = bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
-                            if b_off.checked_add(b_len).map_or(false, |end| end <= bin.len()) {
-                                if let Ok(tex) = decode_png(&bin[b_off..b_off + b_len]) {
-                                    mesh.albedo_tex = Some(Arc::new(tex));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if any_prim_mat {
+        // Populate legacy `mesh.albedo_tex` from the first material that carries a decoded PNG
+        mesh.albedo_tex = parsed_mats.iter().find_map(|m| m.albedo_tex.clone());
+        mesh.materials = parsed_mats;
+    } else {
+        mesh.tri_mat.clear();
+    }
+    if parsed_parts.len() > 1 && mesh.tri_part.len() == mesh.tris.len() {
+        mesh.part_names = parsed_parts;
+    } else {
+        mesh.tri_part.clear();
     }
 
     if mesh.tris.is_empty() {
@@ -573,15 +764,21 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
     Ok(mesh)
 }
 
-/// Export Wavefront `.obj` (with UVs when packed).
+/// Export Wavefront `.obj` (with UVs, `o <part>` multi-part groups, and `usemtl` material groups when present).
 pub fn export_obj(asset: &AssetState) -> String {
     let m = &asset.mesh;
     let mut s = String::with_capacity(m.verts.len() * 32 + m.tris.len() * 32);
     let _ = writeln!(s, "# Exported by hullyeah (pure-Rust headless mesh conditioner)");
-    let _ = writeln!(s, "o {}", m.name);
+    let has_parts = m.used_part_count() > 1;
+    if !has_parts {
+        let _ = writeln!(s, "o {}", m.name);
+    }
     for v in &m.verts {
         let _ = writeln!(s, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z);
     }
+    let has_mats = m.has_materials();
+    let mut cur_mat: Option<u16> = None;
+    let mut cur_part: Option<u16> = None;
     if m.has_uvs() {
         for uv3 in &m.uvs {
             for uv in uv3 {
@@ -589,11 +786,43 @@ pub fn export_obj(asset: &AssetState) -> String {
             }
         }
         for (ti, &t) in m.tris.iter().enumerate() {
+            if has_parts {
+                let pi = m.tri_part[ti];
+                if cur_part != Some(pi) {
+                    cur_part = Some(pi);
+                    let pname = m.part_names.get(pi as usize).map(|x| x.as_str()).unwrap_or(&m.name);
+                    let _ = writeln!(s, "o {pname}");
+                }
+            }
+            if has_mats {
+                let mi = m.tri_mat[ti];
+                if cur_mat != Some(mi) {
+                    cur_mat = Some(mi);
+                    let mname = m.materials.get(mi as usize).map(|x| x.name.as_str()).unwrap_or("asset_pbr");
+                    let _ = writeln!(s, "usemtl {mname}");
+                }
+            }
             let u0 = ti * 3 + 1;
             let _ = writeln!(s, "f {}/{} {}/{} {}/{}", t[0] + 1, u0, t[1] + 1, u0 + 1, t[2] + 1, u0 + 2);
         }
     } else {
-        for &t in &m.tris {
+        for (ti, &t) in m.tris.iter().enumerate() {
+            if has_parts {
+                let pi = m.tri_part[ti];
+                if cur_part != Some(pi) {
+                    cur_part = Some(pi);
+                    let pname = m.part_names.get(pi as usize).map(|x| x.as_str()).unwrap_or(&m.name);
+                    let _ = writeln!(s, "o {pname}");
+                }
+            }
+            if has_mats {
+                let mi = m.tri_mat[ti];
+                if cur_mat != Some(mi) {
+                    cur_mat = Some(mi);
+                    let mname = m.materials.get(mi as usize).map(|x| x.name.as_str()).unwrap_or("asset_pbr");
+                    let _ = writeln!(s, "usemtl {mname}");
+                }
+            }
             let _ = writeln!(s, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1);
         }
     }
@@ -620,7 +849,8 @@ pub fn export_stl_binary(mesh: &Mesh) -> Vec<u8> {
     out
 }
 
-/// Export pure-Rust binary glTF 2.0 `.glb` (Y-up, normals, UVs, PBR, optional `UCX_*` collision hull nodes).
+/// Export pure-Rust binary glTF 2.0 `.glb` (Y-up, normals, UVs, multi-material PBR or
+/// single-draw-call baked Normal + Packed ORM + Albedo PBR, LODs, optional `UCX_*` collision hulls).
 pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
     let to_yup = |p: Vec3| -> [f32; 3] { [p.x as f32, p.z as f32, (-p.y) as f32] };
 
@@ -630,18 +860,53 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         normals: Vec<f32>,
         tangents: Vec<f32>,
         uvs: Vec<f32>,
-        indices: Vec<u32>,
+        /// `(gltf_material_idx, triangle_indices)` sharing the same vertex buffer.
+        primitives: Vec<(usize, Vec<u32>)>,
         min_p: [f32; 3],
         max_p: [f32; 3],
-        mat_idx: usize,
     }
 
-    let pack_indexed = |name: String, verts: &[Vec3], tris: &[[usize; 3]], tri_uvs: Option<&[[Vec2; 3]]>, mat_idx: usize| -> MeshPack {
+    let is_baked = asset.bake_report.is_some() && asset.mesh.has_uvs();
+    let multi_mat_source = asset.high_mesh.as_deref().map_or(false, |h| h.used_material_count() > 1)
+        || asset.mesh.used_material_count() > 1;
+
+    // Build material remap for unbaked multi-material meshes (mapping mesh material slot -> glTF material index)
+    let mut unbaked_mats: Vec<PbrMaterial> = Vec::new();
+    let mut mat_remap: BTreeMap<u16, usize> = BTreeMap::new();
+    if !is_baked && asset.mesh.has_materials() {
+        let mut register_mat = |mi: u16, mats: &[PbrMaterial]| {
+            if !mat_remap.contains_key(&mi) {
+                let idx = unbaked_mats.len();
+                let m = mats.get(mi as usize).cloned().unwrap_or_default();
+                unbaked_mats.push(m);
+                mat_remap.insert(mi, idx);
+            }
+        };
+        for &mi in &asset.mesh.tri_mat {
+            register_mat(mi, &asset.mesh.materials);
+        }
+        for (_, lod_m) in asset.lods.iter() {
+            if lod_m.has_materials() {
+                for &mi in &lod_m.tri_mat {
+                    register_mat(mi, &lod_m.materials);
+                }
+            }
+        }
+    }
+    let hull_mat_idx: usize = if is_baked || unbaked_mats.is_empty() { 1 } else { unbaked_mats.len() };
+
+    let pack_indexed = |name: String,
+                        verts: &[Vec3],
+                        tris: &[[usize; 3]],
+                        tri_uvs: Option<&[[Vec2; 3]]>,
+                        tri_mats: Option<&[u16]>,
+                        fixed_mat: usize|
+     -> MeshPack {
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut tangents = Vec::new();
         let mut uvs = Vec::new();
-        let mut indices = Vec::with_capacity(tris.len() * 3);
+        let mut buckets: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         let mut min_p = [f32::INFINITY; 3];
         let mut max_p = [f32::NEG_INFINITY; 3];
 
@@ -663,6 +928,11 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             let mut key_map: std::collections::HashMap<(usize, i32, i32), u32> = std::collections::HashMap::with_capacity(verts.len() * 2);
 
             for (ti, &t) in tris.iter().enumerate() {
+                let gltf_m = tri_mats
+                    .and_then(|tm| tm.get(ti))
+                    .and_then(|mi| mat_remap.get(mi).copied())
+                    .unwrap_or(fixed_mat);
+                let bucket = buckets.entry(gltf_m).or_default();
                 let u3 = t_uvs.get(ti).copied().unwrap_or([Vec2::ZERO; 3]);
                 for k in 0..3 {
                     let vi = t[k];
@@ -685,7 +955,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
                         uvs.push((1.0 - uv.y) as f32);
                         id
                     });
-                    indices.push(idx);
+                    bucket.push(idx);
                 }
             }
         } else {
@@ -702,10 +972,15 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
                 uvs.push(0.0);
                 uvs.push(0.0);
             }
-            for &t in tris {
-                indices.push(t[0] as u32);
-                indices.push(t[1] as u32);
-                indices.push(t[2] as u32);
+            for (ti, &t) in tris.iter().enumerate() {
+                let gltf_m = tri_mats
+                    .and_then(|tm| tm.get(ti))
+                    .and_then(|mi| mat_remap.get(mi).copied())
+                    .unwrap_or(fixed_mat);
+                let bucket = buckets.entry(gltf_m).or_default();
+                bucket.push(t[0] as u32);
+                bucket.push(t[1] as u32);
+                bucket.push(t[2] as u32);
             }
         }
 
@@ -713,29 +988,77 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             min_p = [0.0; 3];
             max_p = [0.0; 3];
         }
-        MeshPack { name, positions, normals, tangents, uvs, indices, min_p, max_p, mat_idx }
+        let primitives: Vec<(usize, Vec<u32>)> = if buckets.is_empty() {
+            vec![(fixed_mat, Vec::new())]
+        } else {
+            buckets.into_iter().collect()
+        };
+        MeshPack { name, positions, normals, tangents, uvs, primitives, min_p, max_p }
     };
 
     let mut packs = Vec::new();
-    let uv_opt = if asset.mesh.has_uvs() { Some(asset.mesh.uvs.as_slice()) } else { None };
-    packs.push(pack_indexed(asset.mesh.name.clone(), &asset.mesh.verts, &asset.mesh.tris, uv_opt, 0));
+    let part_ids = asset.mesh.used_part_ids();
+    if part_ids.len() > 1 {
+        // Multi-part assembly: export one named glTF visual node per preserved sub-part!
+        for &pid in &part_ids {
+            let sub = asset.mesh.extract_part_mesh(pid);
+            let sub_uv = if sub.has_uvs() { Some(sub.uvs.as_slice()) } else { None };
+            let sub_mat = if !is_baked && !unbaked_mats.is_empty() && sub.has_materials() {
+                Some(sub.tri_mat.as_slice())
+            } else {
+                None
+            };
+            packs.push(pack_indexed(sub.name, &sub.verts, &sub.tris, sub_uv, sub_mat, 0));
+        }
+    } else {
+        let uv_opt = if asset.mesh.has_uvs() { Some(asset.mesh.uvs.as_slice()) } else { None };
+        let mat_slice = if !is_baked && !unbaked_mats.is_empty() { Some(asset.mesh.tri_mat.as_slice()) } else { None };
+        packs.push(pack_indexed(asset.mesh.name.clone(), &asset.mesh.verts, &asset.mesh.tris, uv_opt, mat_slice, 0));
+    }
 
-    // Export generated QEM LOD chain (`<name>_LOD1`, `<name>_LOD2`, ...)
+    // Export generated QEM LOD chain (`<name>_LOD1`, `<part>_LOD1`, ...)
     for (lod_name, lod_m) in asset.lods.iter() {
-        let lod_uv = if lod_m.has_uvs() { Some(lod_m.uvs.as_slice()) } else { None };
-        packs.push(pack_indexed(
-            format!("{}_{lod_name}", asset.mesh.name),
-            &lod_m.verts,
-            &lod_m.tris,
-            lod_uv,
-            0,
-        ));
+        let lod_parts = lod_m.used_part_ids();
+        if lod_parts.len() > 1 {
+            for &pid in &lod_parts {
+                let sub = lod_m.extract_part_mesh(pid);
+                let sub_uv = if sub.has_uvs() { Some(sub.uvs.as_slice()) } else { None };
+                let sub_mat = if !is_baked && !unbaked_mats.is_empty() && sub.has_materials() {
+                    Some(sub.tri_mat.as_slice())
+                } else {
+                    None
+                };
+                packs.push(pack_indexed(
+                    format!("{}_{lod_name}", sub.name),
+                    &sub.verts,
+                    &sub.tris,
+                    sub_uv,
+                    sub_mat,
+                    0,
+                ));
+            }
+        } else {
+            let lod_uv = if lod_m.has_uvs() { Some(lod_m.uvs.as_slice()) } else { None };
+            let lod_mat = if !is_baked && !unbaked_mats.is_empty() && lod_m.has_materials() {
+                Some(lod_m.tri_mat.as_slice())
+            } else {
+                None
+            };
+            packs.push(pack_indexed(
+                format!("{}_{lod_name}", asset.mesh.name),
+                &lod_m.verts,
+                &lod_m.tris,
+                lod_uv,
+                lod_mat,
+                0,
+            ));
+        }
     }
 
     if include_hulls {
         if let Some(ref hr) = asset.hull_report {
             for h in &hr.hulls {
-                packs.push(pack_indexed(h.name.clone(), &h.verts, &h.tris, None, 1));
+                packs.push(pack_indexed(h.name.clone(), &h.verts, &h.tris, None, None, hull_mat_idx));
             }
         }
     }
@@ -776,13 +1099,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             None
         };
 
-        let bv_idx = bvs.len();
-        let off = bin.len();
-        for i in &pk.indices { bin.extend_from_slice(&i.to_le_bytes()); }
-        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34963}}"#, bin.len() - off));
-
         let vcnt = pk.positions.len() / 3;
-        let icnt = pk.indices.len();
         let acc_pos = accs.len();
         accs.push(format!(
             r#"{{"bufferView":{bv_pos},"componentType":5126,"count":{vcnt},"type":"VEC3","min":[{:.4},{:.4},{:.4}],"max":[{:.4},{:.4},{:.4}]}}"#,
@@ -792,46 +1109,84 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         accs.push(format!(r#"{{"bufferView":{bv_norm},"componentType":5126,"count":{vcnt},"type":"VEC3"}}"#));
         let acc_uv = accs.len();
         accs.push(format!(r#"{{"bufferView":{bv_uv},"componentType":5126,"count":{vcnt},"type":"VEC2"}}"#));
-        let acc_idx = accs.len();
-        accs.push(format!(r#"{{"bufferView":{bv_idx},"componentType":5125,"count":{icnt},"type":"SCALAR"}}"#));
 
         let attrs = if let Some(acc_tan) = acc_tan_opt {
             format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TANGENT":{acc_tan},"TEXCOORD_0":{acc_uv}"#)
         } else {
             format!(r#""POSITION":{acc_pos},"NORMAL":{acc_norm},"TEXCOORD_0":{acc_uv}"#)
         };
+
+        let mut prims_json: Vec<String> = Vec::with_capacity(pk.primitives.len());
+        for (mat_idx, indices) in &pk.primitives {
+            let bv_idx = bvs.len();
+            let off = bin.len();
+            for i in indices { bin.extend_from_slice(&i.to_le_bytes()); }
+            bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off},"byteLength":{},"target":34963}}"#, bin.len() - off));
+            let acc_idx = accs.len();
+            accs.push(format!(r#"{{"bufferView":{bv_idx},"componentType":5125,"count":{},"type":"SCALAR"}}"#, indices.len()));
+            prims_json.push(format!(
+                r#"{{"attributes":{{{attrs}}},"indices":{acc_idx},"material":{mat_idx}}}"#
+            ));
+        }
+
         let escaped_name = json_escape_str(&pk.name);
         meshes_json.push(format!(
-            r#"{{"name":{escaped_name},"primitives":[{{"attributes":{{{attrs}}},"indices":{acc_idx},"material":{}}}]}}"#,
-            pk.mat_idx
+            r#"{{"name":{escaped_name},"primitives":[{}]}}"#,
+            prims_json.join(",")
         ));
         nodes_json.push(format!(r#"{{"mesh":{mi},"name":{escaped_name}}}"#));
         scene_nodes.push(mi.to_string());
     }
 
-    // Optional embedded baked PBR Normal, Ambient Occlusion & Albedo PNG textures
+    let fmt_emissive = |e: [f32; 3]| -> String {
+        if e[0] > 1e-4 || e[1] > 1e-4 || e[2] > 1e-4 {
+            format!(r#","emissiveFactor":[{:.4},{:.4},{:.4}]"#, e[0], e[1], e[2])
+        } else {
+            String::new()
+        }
+    };
+
+    // Build glTF materials[] & optional embedded PBR Normal / ORM / AO / Albedo PNG textures
     let mut textures_chunk = String::new();
-    let mat0_json = if let (Some(ref br), true) = (&asset.bake_report, asset.mesh.has_uvs()) {
+    let mut materials_json: Vec<String> = Vec::new();
+
+    if let (Some(ref br), true) = (&asset.bake_report, asset.mesh.has_uvs()) {
         while bin.len() % 4 != 0 { bin.push(0); }
         let bv_nrm = bvs.len();
         let off_n = bin.len();
         bin.extend_from_slice(&br.normal_png);
         bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_n},"byteLength":{}}}"#, br.normal_png.len()));
 
+        // Multi-material Forma assemblies share a single glTF 2.0 Packed ORM PNG (`R=AO, G=Roughness, B=Metallic`)
+        // across both `occlusionTexture` and `metallicRoughnessTexture` (1 draw call, zero duplicate image!).
+        let use_packed_orm = multi_mat_source && br.orm_png.is_some();
+        let occ_bytes: &[u8] = if use_packed_orm {
+            br.orm_png.as_deref().unwrap_or(&br.ao_png)
+        } else {
+            &br.ao_png
+        };
         while bin.len() % 4 != 0 { bin.push(0); }
-        let bv_ao = bvs.len();
+        let bv_occ = bvs.len();
         let off_a = bin.len();
-        bin.extend_from_slice(&br.ao_png);
-        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_a},"byteLength":{}}}"#, br.ao_png.len()));
+        bin.extend_from_slice(occ_bytes);
+        bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_a},"byteLength":{}}}"#, occ_bytes.len()));
 
         let mut images = vec![
             format!(r#"{{"bufferView":{bv_nrm},"mimeType":"image/png"}}"#),
-            format!(r#"{{"bufferView":{bv_ao},"mimeType":"image/png"}}"#),
+            format!(r#"{{"bufferView":{bv_occ},"mimeType":"image/png"}}"#),
         ];
         let mut textures = vec![
             r#"{"sampler":0,"source":0}"#.to_string(),
             r#"{"sampler":0,"source":1}"#.to_string(),
         ];
+
+        let primary_mat = asset
+            .mesh
+            .materials
+            .first()
+            .or_else(|| asset.high_mesh.as_deref().and_then(|h| h.materials.first()))
+            .cloned()
+            .unwrap_or_default();
 
         let pbr_base = if let Some(ref alb_png) = br.albedo_png {
             while bin.len() % 4 != 0 { bin.push(0); }
@@ -841,9 +1196,25 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             bvs.push(format!(r#"{{"buffer":0,"byteOffset":{off_c},"byteLength":{}}}"#, alb_png.len()));
             images.push(format!(r#"{{"bufferView":{bv_alb},"mimeType":"image/png"}}"#));
             textures.push(r#"{"sampler":0,"source":2}"#.to_string());
-            r#""baseColorTexture":{"index":2},"metallicFactor":0.1,"roughnessFactor":0.6"#
+            if use_packed_orm {
+                r#""baseColorTexture":{"index":2},"metallicRoughnessTexture":{"index":1},"metallicFactor":1.0,"roughnessFactor":1.0"#.to_string()
+            } else {
+                format!(
+                    r#""baseColorTexture":{{"index":2}},"metallicFactor":{:.4},"roughnessFactor":{:.4}"#,
+                    primary_mat.metallic, primary_mat.roughness
+                )
+            }
+        } else if use_packed_orm {
+            format!(
+                r#""baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicRoughnessTexture":{{"index":1}},"metallicFactor":1.0,"roughnessFactor":1.0"#,
+                primary_mat.base_color[0], primary_mat.base_color[1], primary_mat.base_color[2], primary_mat.base_color[3]
+            )
         } else {
-            r#""baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6"#
+            format!(
+                r#""baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}"#,
+                primary_mat.base_color[0], primary_mat.base_color[1], primary_mat.base_color[2], primary_mat.base_color[3],
+                primary_mat.metallic, primary_mat.roughness
+            )
         };
 
         textures_chunk = format!(
@@ -851,12 +1222,34 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             images.join(","),
             textures.join(",")
         );
-        format!(
-            r#"{{"name":"asset_pbr","pbrMetallicRoughness":{{{pbr_base}}},"normalTexture":{{"index":0}},"occlusionTexture":{{"index":1,"strength":1.0}}}}"#
-        )
+        let mname = if multi_mat_source {
+            json_escape_str("asset_baked_pbr")
+        } else {
+            json_escape_str(&primary_mat.name)
+        };
+        let em = if multi_mat_source { String::new() } else { fmt_emissive(primary_mat.emissive) };
+        materials_json.push(format!(
+            r#"{{"name":{mname},"pbrMetallicRoughness":{{{pbr_base}}},"normalTexture":{{"index":0}},"occlusionTexture":{{"index":1,"strength":1.0}}{em}}}"#
+        ));
+    } else if !unbaked_mats.is_empty() {
+        for m in &unbaked_mats {
+            let mname = json_escape_str(&m.name);
+            let em = fmt_emissive(m.emissive);
+            materials_json.push(format!(
+                r#"{{"name":{mname},"pbrMetallicRoughness":{{"baseColorFactor":[{:.4},{:.4},{:.4},{:.4}],"metallicFactor":{:.4},"roughnessFactor":{:.4}}}{em}}}"#,
+                m.base_color[0], m.base_color[1], m.base_color[2], m.base_color[3],
+                m.metallic, m.roughness
+            ));
+        }
     } else {
-        r#"{"name":"asset_pbr","pbrMetallicRoughness":{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6}}"#.to_string()
-    };
+        materials_json.push(
+            r#"{"name":"asset_pbr","pbrMetallicRoughness":{"baseColorFactor":[0.74,0.78,0.84,1],"metallicFactor":0.1,"roughnessFactor":0.6}}"#.to_string()
+        );
+    }
+
+    materials_json.push(
+        r#"{"name":"collision_hull","alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorFactor":[0.20,0.82,0.55,0.30],"metallicFactor":0.0,"roughnessFactor":0.9}}"#.to_string()
+    );
 
     while bin.len() % 4 != 0 { bin.push(0); }
 
@@ -865,10 +1258,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
             r#"{{"asset":{{"version":"2.0","generator":"hullyeah"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"#,
             r#""nodes":[{}],"#,
             r#"{}"#,
-            r#""materials":["#,
-            r#"{},"#,
-            r#"{{"name":"collision_hull","alphaMode":"BLEND","pbrMetallicRoughness":{{"baseColorFactor":[0.20,0.82,0.55,0.30],"metallicFactor":0.0,"roughnessFactor":0.9}}}}"#,
-            r#"],"#,
+            r#""materials":[{}],"#,
             r#""meshes":[{}],"#,
             r#""buffers":[{{"byteLength":{}}}],"#,
             r#""bufferViews":[{}],"#,
@@ -877,7 +1267,7 @@ pub fn export_glb(asset: &AssetState, include_hulls: bool) -> Vec<u8> {
         scene_nodes.join(","),
         nodes_json.join(","),
         textures_chunk,
-        mat0_json,
+        materials_json.join(","),
         meshes_json.join(","),
         bin.len(),
         bvs.join(","),
@@ -911,19 +1301,197 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
         s,
         "#usda 1.0\n(\n    defaultPrim = \"Asset\"\n    metersPerUnit = {meters_per_unit}\n    upAxis = \"Z\"\n)\n"
     );
-    s.push_str("def Xform \"Asset\"\n{\n");
-    s.push_str("    def Mesh \"Visual\"\n    {\n");
-    let counts = vec!["3"; m.tris.len()].join(", ");
-    let _ = writeln!(s, "        int[] faceVertexCounts = [{counts}]");
-    let idxs: Vec<String> = m.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
-    let _ = writeln!(s, "        int[] faceVertexIndices = [{}]", idxs.join(", "));
-    let pts: Vec<String> = m.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
-    let _ = writeln!(s, "        point3f[] points = [{}]", pts.join(", "));
-    if m.has_uvs() {
-        let uvs: Vec<String> = m.uvs.iter().flat_map(|u3| u3.iter()).map(|u| format!("({:.4}, {:.4})", u.x, u.y)).collect();
-        let _ = writeln!(s, "        texCoord2f[] primvars:st = [{}] (\n            interpolation = \"faceVarying\"\n        )", uvs.join(", "));
+    if m.used_part_count() > 1 {
+        s.push_str("def Xform \"Asset\"\n{\n");
+    } else {
+        s.push_str("def Xform \"Asset\" (\n    prepend apiSchemas = [\"PhysicsRigidBodyAPI\", \"PhysicsMassAPI\"]\n)\n{\n");
     }
-    s.push_str("    }\n");
+
+    // Emit preserved UsdPreviewSurface materials when present (single-material binding or multi-material GeomSubsets)
+    let mut usd_mat_map: BTreeMap<u16, String> = BTreeMap::new();
+    if m.has_materials() {
+        let mut used_ids: Vec<u16> = Vec::new();
+        for &mi in &m.tri_mat {
+            if !usd_mat_map.contains_key(&mi) {
+                let raw_name = m.materials.get(mi as usize).map(|x| x.name.as_str()).unwrap_or("mat");
+                let safe: String = raw_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
+                let safe = if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
+                    format!("Mat_{mi}_{safe}")
+                } else {
+                    format!("{safe}_{mi}")
+                };
+                usd_mat_map.insert(mi, safe);
+                used_ids.push(mi);
+            }
+        }
+        if !used_ids.is_empty() {
+            s.push_str("    def Scope \"Materials\"\n    {\n");
+            for mi in used_ids {
+                let pm = m.materials.get(mi as usize).cloned().unwrap_or_default();
+                let mprim = &usd_mat_map[&mi];
+                let _ = write!(
+                    s,
+                    "        def Material \"{mprim}\"\n        {{\n\
+                             token outputs:surface.connect = </Asset/Materials/{mprim}/PBRShader.outputs:surface>\n\
+                             def Shader \"PBRShader\"\n            {{\n\
+                                 uniform token info:id = \"UsdPreviewSurface\"\n\
+                                 color3f inputs:diffuseColor = ({:.4}, {:.4}, {:.4})\n\
+                                 float inputs:metallic = {:.4}\n\
+                                 float inputs:roughness = {:.4}\n\
+                                 token outputs:surface\n            }}\n        }}\n",
+                    pm.base_color[0], pm.base_color[1], pm.base_color[2], pm.metallic, pm.roughness
+                );
+            }
+            s.push_str("    }\n\n");
+        }
+    }
+
+    let sanitize_usd = |raw: &str, idx: usize| -> String {
+        let safe: String = raw
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
+            format!("Part_{idx}_{safe}")
+        } else {
+            safe
+        }
+    };
+
+    let write_usd_mesh = |out: &mut String, indent: &str, prim_name: &str, mesh_ref: &Mesh| {
+        let _ = writeln!(out, "{indent}def Mesh \"{prim_name}\"\n{indent}{{");
+        let sub_used_mats: Vec<u16> = if mesh_ref.has_materials() {
+            let mut u = Vec::new();
+            for &mi in &mesh_ref.tri_mat {
+                if !u.contains(&mi) && usd_mat_map.contains_key(&mi) {
+                    u.push(mi);
+                }
+            }
+            u
+        } else {
+            Vec::new()
+        };
+        if sub_used_mats.len() == 1 {
+            let mprim = &usd_mat_map[&sub_used_mats[0]];
+            let _ = writeln!(out, "{indent}    rel material:binding = </Asset/Materials/{mprim}>");
+        }
+        let counts = vec!["3"; mesh_ref.tris.len()].join(", ");
+        let _ = writeln!(out, "{indent}    int[] faceVertexCounts = [{counts}]");
+        let idxs: Vec<String> = mesh_ref.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
+        let _ = writeln!(out, "{indent}    int[] faceVertexIndices = [{}]", idxs.join(", "));
+        let pts: Vec<String> = mesh_ref.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
+        let _ = writeln!(out, "{indent}    point3f[] points = [{}]", pts.join(", "));
+        if mesh_ref.has_uvs() {
+            let uvs: Vec<String> = mesh_ref.uvs.iter().flat_map(|u3| u3.iter()).map(|u| format!("({:.4}, {:.4})", u.x, u.y)).collect();
+            let _ = writeln!(out, "{indent}    texCoord2f[] primvars:st = [{}] (\n{indent}        interpolation = \"faceVarying\"\n{indent}    )", uvs.join(", "));
+        }
+        if sub_used_mats.len() > 1 {
+            let mut by_mat: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+            for (ti, &mi) in mesh_ref.tri_mat.iter().enumerate() {
+                if usd_mat_map.contains_key(&mi) {
+                    by_mat.entry(mi).or_default().push(ti.to_string());
+                }
+            }
+            for (mi, faces) in by_mat {
+                let mprim = &usd_mat_map[&mi];
+                let _ = write!(
+                    out,
+                    "{indent}    def GeomSubset \"subset_{mprim}\"\n{indent}    {{\n\
+                     {indent}        uniform token elementType = \"face\"\n\
+                     {indent}        uniform token familyName = \"materialBind\"\n\
+                     {indent}        int[] indices = [{}]\n\
+                     {indent}        rel material:binding = </Asset/Materials/{mprim}>\n{indent}    }}\n",
+                    faces.join(", ")
+                );
+            }
+        }
+        let _ = writeln!(out, "{indent}}}");
+    };
+
+    let part_ids = m.used_part_ids();
+    let per_part_hulls = asset
+        .hull_report
+        .as_ref()
+        .map_or(false, |hr| hr.hulls.iter().any(|h| h.part_name.is_some()));
+
+    let phys_arc = asset
+        .physics_report
+        .clone()
+        .unwrap_or_else(|| Arc::new(compute_physics_report(m, None, None)));
+    let write_usd_mass = |out: &mut String, indent: &str, bi: &BodyInertia| {
+        let _ = writeln!(out, "{indent}float physics:mass = {:.6}", bi.mass);
+        let _ = writeln!(
+            out,
+            "{indent}point3f physics:centerOfMass = ({:.6}, {:.6}, {:.6})",
+            bi.com.x * scale, bi.com.y * scale, bi.com.z * scale
+        );
+        let i_scale = scale * scale;
+        let _ = writeln!(
+            out,
+            "{indent}float3 physics:diagonalInertia = ({:.6}, {:.6}, {:.6})",
+            bi.principal_inertia[0] * i_scale,
+            bi.principal_inertia[1] * i_scale,
+            bi.principal_inertia[2] * i_scale
+        );
+        let _ = writeln!(
+            out,
+            "{indent}quatf physics:principalAxes = ({:.6}, {:.6}, {:.6}, {:.6})",
+            bi.principal_quat[0], bi.principal_quat[1], bi.principal_quat[2], bi.principal_quat[3]
+        );
+    };
+
+    if part_ids.len() > 1 {
+        for (idx, &pid) in part_ids.iter().enumerate() {
+            let sub = m.extract_part_mesh(pid);
+            let pprim = sanitize_usd(&sub.name, idx);
+            if let Some(p_bi) = phys_arc.parts.iter().find(|p| p.name == sub.name) {
+                let _ = writeln!(
+                    s,
+                    "    def Xform \"{pprim}\" (\n        prepend apiSchemas = [\"PhysicsRigidBodyAPI\", \"PhysicsMassAPI\"]\n    )\n    {{"
+                );
+                write_usd_mass(&mut s, "        ", p_bi);
+            } else {
+                let _ = writeln!(s, "    def Xform \"{pprim}\"\n    {{");
+            }
+            write_usd_mesh(&mut s, "        ", "Visual", &sub);
+            if per_part_hulls {
+                if let Some(ref hr) = asset.hull_report {
+                    let phulls: Vec<_> = hr
+                        .hulls
+                        .iter()
+                        .filter(|h| h.part_name.as_deref() == Some(sub.name.as_str()))
+                        .collect();
+                    if !phulls.is_empty() {
+                        s.push_str("\n        def Xform \"Collision\"\n        {\n");
+                        for h in phulls {
+                            let hprim = sanitize_usd(&h.name, idx);
+                            let _ = writeln!(
+                                s,
+                                "            def Mesh \"{hprim}\" (\n                prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsMeshCollisionAPI\"]\n            )\n            {{"
+                            );
+                            s.push_str("                uniform token physics:approximation = \"convexHull\"\n");
+                            s.push_str("                token purpose = \"guide\"\n");
+                            let hcnt = vec!["3"; h.tris.len()].join(", ");
+                            let hidx: Vec<String> = h.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
+                            let hpts: Vec<String> = h.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
+                            let _ = writeln!(s, "                int[] faceVertexCounts = [{hcnt}]");
+                            let _ = writeln!(s, "                int[] faceVertexIndices = [{}]", hidx.join(", "));
+                            let _ = writeln!(s, "                point3f[] points = [{}]", hpts.join(", "));
+                            s.push_str("            }\n");
+                        }
+                        s.push_str("        }\n");
+                    }
+                }
+            }
+            s.push_str("    }\n");
+        }
+    } else {
+        write_usd_mesh(&mut s, "    ", "Visual", m);
+        write_usd_mass(&mut s, "    ", &phys_arc.total);
+    }
 
     if !asset.lods.is_empty() {
         s.push_str("\n    def Xform \"LODs\"\n    {\n");
@@ -940,26 +1508,28 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
         s.push_str("    }\n");
     }
 
-    if let Some(ref hr) = asset.hull_report {
-        if !hr.hulls.is_empty() {
-            s.push_str("\n    def Xform \"Collision\"\n    {\n");
-            for h in &hr.hulls {
-                let _ = writeln!(
-                    s,
-                    "        def Mesh \"{}\" (\n            prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsMeshCollisionAPI\"]\n        )\n        {{",
-                    h.name
-                );
-                s.push_str("            uniform token physics:approximation = \"convexHull\"\n");
-                s.push_str("            token purpose = \"guide\"\n");
-                let hcnt = vec!["3"; h.tris.len()].join(", ");
-                let hidx: Vec<String> = h.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
-                let hpts: Vec<String> = h.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
-                let _ = writeln!(s, "            int[] faceVertexCounts = [{hcnt}]");
-                let _ = writeln!(s, "            int[] faceVertexIndices = [{}]", hidx.join(", "));
-                let _ = writeln!(s, "            point3f[] points = [{}]", hpts.join(", "));
-                s.push_str("        }\n");
+    if !(part_ids.len() > 1 && per_part_hulls) {
+        if let Some(ref hr) = asset.hull_report {
+            if !hr.hulls.is_empty() {
+                s.push_str("\n    def Xform \"Collision\"\n    {\n");
+                for h in &hr.hulls {
+                    let _ = writeln!(
+                        s,
+                        "        def Mesh \"{}\" (\n            prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsMeshCollisionAPI\"]\n        )\n        {{",
+                        h.name
+                    );
+                    s.push_str("            uniform token physics:approximation = \"convexHull\"\n");
+                    s.push_str("            token purpose = \"guide\"\n");
+                    let hcnt = vec!["3"; h.tris.len()].join(", ");
+                    let hidx: Vec<String> = h.tris.iter().flat_map(|t| [t[0].to_string(), t[1].to_string(), t[2].to_string()]).collect();
+                    let hpts: Vec<String> = h.verts.iter().map(|v| format!("({:.4}, {:.4}, {:.4})", v.x * scale, v.y * scale, v.z * scale)).collect();
+                    let _ = writeln!(s, "            int[] faceVertexCounts = [{hcnt}]");
+                    let _ = writeln!(s, "            int[] faceVertexIndices = [{}]", hidx.join(", "));
+                    let _ = writeln!(s, "            point3f[] points = [{}]", hpts.join(", "));
+                    s.push_str("        }\n");
+                }
+                s.push_str("    }\n");
             }
-            s.push_str("    }\n");
         }
     }
     s.push_str("}\n");
@@ -967,37 +1537,385 @@ pub fn export_usda(asset: &AssetState, meters_per_unit: f64) -> String {
 }
 
 /// Export pure-Rust Godot 4 `.tscn` (`StaticBody3D` + `ConvexPolygonShape3D` collision hulls, Y-up meters).
+/// For multi-part articulated assemblies (`decompose(per_part=true)`), creates a root `Node3D`
+/// with one `StaticBody3D` child per named sub-part and parents each part's collision shapes under it.
 pub fn export_godot_tscn(asset: &AssetState) -> String {
     let to_yup = |p: Vec3| -> (f64, f64, f64) { (p.x, p.z, -p.y) };
     let mut sub_res = String::new();
     let mut nodes = String::new();
     let mut sub_id = 0usize;
 
-    nodes.push_str("[node name=\"Asset\" type=\"StaticBody3D\"]\n\n");
-    if let Some(ref hr) = asset.hull_report {
-        for h in &hr.hulls {
-            sub_id += 1;
-            let coords: Vec<String> = h
-                .verts
-                .iter()
-                .map(|&v| {
-                    let (x, y, z) = to_yup(v);
-                    format!("{x:.4}, {y:.4}, {z:.4}")
-                })
-                .collect();
-            let _ = writeln!(
-                sub_res,
-                "[sub_resource type=\"ConvexPolygonShape3D\" id=\"Hull_{sub_id}\"]\npoints = PackedVector3Array({})\n",
-                coords.join(", ")
-            );
-            let _ = writeln!(
-                nodes,
-                "[node name=\"{}\" type=\"CollisionShape3D\" parent=\".\"]\nshape = SubResource(\"Hull_{sub_id}\")\n",
-                h.name
-            );
+    let has_per_part = asset
+        .hull_report
+        .as_ref()
+        .map_or(false, |hr| hr.hulls.iter().any(|h| h.part_name.is_some()));
+
+    if has_per_part {
+        nodes.push_str("[node name=\"Asset\" type=\"Node3D\"]\n\n");
+        let mut emitted_parts: Vec<String> = Vec::new();
+        if let Some(ref hr) = asset.hull_report {
+            for h in &hr.hulls {
+                sub_id += 1;
+                let coords: Vec<String> = h
+                    .verts
+                    .iter()
+                    .map(|&v| {
+                        let (x, y, z) = to_yup(v);
+                        format!("{x:.4}, {y:.4}, {z:.4}")
+                    })
+                    .collect();
+                let _ = writeln!(
+                    sub_res,
+                    "[sub_resource type=\"ConvexPolygonShape3D\" id=\"Hull_{sub_id}\"]\npoints = PackedVector3Array({})\n",
+                    coords.join(", ")
+                );
+                let parent = if let Some(ref pn) = h.part_name {
+                    if !emitted_parts.contains(pn) {
+                        emitted_parts.push(pn.clone());
+                        let _ = writeln!(nodes, "[node name=\"{pn}\" type=\"StaticBody3D\" parent=\".\"]\n");
+                    }
+                    pn.as_str()
+                } else {
+                    "."
+                };
+                let _ = writeln!(
+                    nodes,
+                    "[node name=\"{}\" type=\"CollisionShape3D\" parent=\"{parent}\"]\nshape = SubResource(\"Hull_{sub_id}\")\n",
+                    h.name
+                );
+            }
+        }
+    } else {
+        nodes.push_str("[node name=\"Asset\" type=\"StaticBody3D\"]\n\n");
+        if let Some(ref hr) = asset.hull_report {
+            for h in &hr.hulls {
+                sub_id += 1;
+                let coords: Vec<String> = h
+                    .verts
+                    .iter()
+                    .map(|&v| {
+                        let (x, y, z) = to_yup(v);
+                        format!("{x:.4}, {y:.4}, {z:.4}")
+                    })
+                    .collect();
+                let _ = writeln!(
+                    sub_res,
+                    "[sub_resource type=\"ConvexPolygonShape3D\" id=\"Hull_{sub_id}\"]\npoints = PackedVector3Array({})\n",
+                    coords.join(", ")
+                );
+                let _ = writeln!(
+                    nodes,
+                    "[node name=\"{}\" type=\"CollisionShape3D\" parent=\".\"]\nshape = SubResource(\"Hull_{sub_id}\")\n",
+                    h.name
+                );
+            }
         }
     }
     format!("[gd_scene load_steps={} format=3]\n\n{sub_res}{nodes}", sub_id + 1)
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_ident(raw: &str, fallback: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if s.is_empty() { fallback.to_string() } else { s }
+}
+
+/// Export self-contained pure-Rust MuJoCo 3.x MJCF `.xml` with inline `<mesh>` visual/collision
+/// geometry, preserved PBR `<material>`s, exact polyhedral `<inertial fullinertia="..."/>`,
+/// and multi-part `<body>` hierarchy when the asset carries named sub-parts.
+pub fn export_mujoco_mjcf(asset: &AssetState) -> String {
+    let m = &asset.mesh;
+    let phys = asset
+        .physics_report
+        .clone()
+        .unwrap_or_else(|| Arc::new(compute_physics_report(m, None, None)));
+    let model_name = xml_escape(&sanitize_ident(&m.name, "asset"));
+    let mut s = String::with_capacity(m.verts.len() * 24 + 4096);
+
+    let _ = writeln!(s, "<!-- Exported by hullyeah (pure-Rust headless robotics/sim conditioner) -->");
+    let _ = writeln!(s, "<mujoco model=\"{model_name}\">");
+    s.push_str("  <compiler angle=\"radian\" autolimits=\"true\"/>\n");
+    s.push_str("  <default>\n");
+    s.push_str("    <default class=\"visual\">\n");
+    s.push_str("      <geom type=\"mesh\" contype=\"0\" conaffinity=\"0\" group=\"2\"/>\n");
+    s.push_str("    </default>\n");
+    s.push_str("    <default class=\"collision\">\n");
+    s.push_str("      <geom type=\"mesh\" contype=\"1\" conaffinity=\"1\" group=\"3\" rgba=\"0.20 0.82 0.55 0.30\"/>\n");
+    s.push_str("    </default>\n");
+    s.push_str("  </default>\n");
+
+    // <asset>: materials + inline visual & convex collision meshes (zero external file deps!)
+    s.push_str("  <asset>\n");
+    let mut mat_names_xml: Vec<String> = Vec::new();
+    if !m.materials.is_empty() {
+        for (mi, pm) in m.materials.iter().enumerate() {
+            let mn = xml_escape(&sanitize_ident(&pm.name, &format!("mat_{mi}")));
+            let r = linear_to_srgb(pm.base_color[0] as f64);
+            let g = linear_to_srgb(pm.base_color[1] as f64);
+            let b = linear_to_srgb(pm.base_color[2] as f64);
+            let a = pm.base_color[3] as f64;
+            let spec = (0.15 + 0.75 * pm.metallic as f64).clamp(0.0, 1.0);
+            let shin = (1.0 - pm.roughness as f64).clamp(0.05, 1.0);
+            let _ = writeln!(
+                s,
+                "    <material name=\"{mn}\" rgba=\"{r:.4} {g:.4} {b:.4} {a:.4}\" specular=\"{spec:.3}\" shininess=\"{shin:.3}\"/>"
+            );
+            mat_names_xml.push(mn);
+        }
+    } else {
+        s.push_str("    <material name=\"asset_pbr\" rgba=\"0.7400 0.7800 0.8400 1.0000\" specular=\"0.250\" shininess=\"0.400\"/>\n");
+        mat_names_xml.push("asset_pbr".to_string());
+    }
+
+    let fmt_verts = |verts: &[Vec3]| -> String {
+        verts
+            .iter()
+            .map(|v| format!("{:.5} {:.5} {:.5}", v.x, v.y, v.z))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let fmt_faces = |tris: &[[usize; 3]]| -> String {
+        tris.iter()
+            .map(|t| format!("{} {} {}", t[0], t[1], t[2]))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let part_ids = m.used_part_ids();
+    let mut sub_parts: Vec<(String, Mesh)> = Vec::new();
+    if part_ids.len() > 1 {
+        for &pid in &part_ids {
+            let sub = m.extract_part_mesh(pid);
+            let vname = xml_escape(&sanitize_ident(&sub.name, &format!("part_{pid}")));
+            let _ = writeln!(
+                s,
+                "    <mesh name=\"{vname}_vis\" vertex=\"{}\" face=\"{}\"/>",
+                fmt_verts(&sub.verts),
+                fmt_faces(&sub.tris)
+            );
+            sub_parts.push((vname, sub));
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "    <mesh name=\"{model_name}_vis\" vertex=\"{}\" face=\"{}\"/>",
+            fmt_verts(&m.verts),
+            fmt_faces(&m.tris)
+        );
+    }
+
+    if let Some(ref hr) = asset.hull_report {
+        for h in &hr.hulls {
+            let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+            let _ = writeln!(s, "    <mesh name=\"{hname}\" vertex=\"{}\"/>", fmt_verts(&h.verts));
+        }
+    }
+    s.push_str("  </asset>\n");
+
+    let write_inertial = |out: &mut String, indent: &str, bi: &BodyInertia| {
+        let _ = writeln!(
+            out,
+            "{indent}<inertial pos=\"{:.6} {:.6} {:.6}\" mass=\"{:.6}\" fullinertia=\"{:.8e} {:.8e} {:.8e} {:.8e} {:.8e} {:.8e}\"/>",
+            bi.com.x,
+            bi.com.y,
+            bi.com.z,
+            bi.mass,
+            bi.inertia[0],
+            bi.inertia[1],
+            bi.inertia[2],
+            bi.inertia[3],
+            bi.inertia[4],
+            bi.inertia[5]
+        );
+    };
+
+    s.push_str("  <worldbody>\n");
+    if sub_parts.len() > 1 {
+        let _ = writeln!(s, "    <body name=\"{model_name}\">");
+        s.push_str("      <freejoint/>\n");
+        let per_part_hulls = asset
+            .hull_report
+            .as_ref()
+            .map_or(false, |hr| hr.hulls.iter().any(|h| h.part_name.is_some()));
+        for (vname, sub) in &sub_parts {
+            let _ = writeln!(s, "      <body name=\"{vname}\">");
+            if let Some(p_bi) = phys.parts.iter().find(|p| p.name == sub.name) {
+                write_inertial(&mut s, "        ", p_bi);
+            }
+            let mat_ref = sub
+                .tri_mat
+                .first()
+                .and_then(|&mi| mat_names_xml.get(mi as usize))
+                .or_else(|| mat_names_xml.first())
+                .map(|x| x.as_str())
+                .unwrap_or("asset_pbr");
+            let _ = writeln!(s, "        <geom class=\"visual\" mesh=\"{vname}_vis\" material=\"{mat_ref}\"/>");
+            if per_part_hulls {
+                if let Some(ref hr) = asset.hull_report {
+                    for h in hr.hulls.iter().filter(|h| h.part_name.as_deref() == Some(sub.name.as_str())) {
+                        let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+                        let _ = writeln!(s, "        <geom class=\"collision\" mesh=\"{hname}\"/>");
+                    }
+                }
+            }
+            s.push_str("      </body>\n");
+        }
+        if !per_part_hulls {
+            if let Some(ref hr) = asset.hull_report {
+                for h in &hr.hulls {
+                    let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+                    let _ = writeln!(s, "      <geom class=\"collision\" mesh=\"{hname}\"/>");
+                }
+            }
+        }
+        s.push_str("    </body>\n");
+    } else {
+        let _ = writeln!(s, "    <body name=\"{model_name}\">");
+        s.push_str("      <freejoint/>\n");
+        write_inertial(&mut s, "      ", &phys.total);
+        let mat_ref = mat_names_xml.first().map(|x| x.as_str()).unwrap_or("asset_pbr");
+        let _ = writeln!(s, "      <geom class=\"visual\" mesh=\"{model_name}_vis\" material=\"{mat_ref}\"/>");
+        if let Some(ref hr) = asset.hull_report {
+            for h in &hr.hulls {
+                let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+                let _ = writeln!(s, "      <geom class=\"collision\" mesh=\"{hname}\"/>");
+            }
+        } else {
+            let _ = writeln!(s, "      <geom class=\"collision\" mesh=\"{model_name}_vis\"/>");
+        }
+        s.push_str("    </body>\n");
+    }
+    s.push_str("  </worldbody>\n");
+    s.push_str("</mujoco>\n");
+    s
+}
+
+/// Export pure-Rust ROS / Gazebo / Isaac Lab URDF `.urdf` with exact closed-form polyhedral
+/// `<inertial>` tensors, preserved PBR `<material>` colors, per-hull `<collision>` entries,
+/// and multi-link fixed-joint hierarchy for named assembly parts.
+pub fn export_urdf(asset: &AssetState, mesh_prefix: &str) -> String {
+    let m = &asset.mesh;
+    let phys = asset
+        .physics_report
+        .clone()
+        .unwrap_or_else(|| Arc::new(compute_physics_report(m, None, None)));
+    let robot_name = xml_escape(&sanitize_ident(&m.name, "asset"));
+    let mut s = String::with_capacity(2048);
+
+    s.push_str("<?xml version=\"1.0\"?>\n");
+    let _ = writeln!(s, "<!-- Exported by hullyeah (exact polyhedral inertia + convex collision hulls) -->");
+    let _ = writeln!(s, "<robot name=\"{robot_name}\">");
+
+    let mut mat_names_xml: Vec<String> = Vec::new();
+    if !m.materials.is_empty() {
+        for (mi, pm) in m.materials.iter().enumerate() {
+            let mn = xml_escape(&sanitize_ident(&pm.name, &format!("mat_{mi}")));
+            let r = linear_to_srgb(pm.base_color[0] as f64);
+            let g = linear_to_srgb(pm.base_color[1] as f64);
+            let b = linear_to_srgb(pm.base_color[2] as f64);
+            let a = pm.base_color[3] as f64;
+            let _ = writeln!(s, "  <material name=\"{mn}\"><color rgba=\"{r:.4} {g:.4} {b:.4} {a:.4}\"/></material>");
+            mat_names_xml.push(mn);
+        }
+    } else {
+        s.push_str("  <material name=\"asset_pbr\"><color rgba=\"0.7400 0.7800 0.8400 1.0000\"/></material>\n");
+        mat_names_xml.push("asset_pbr".to_string());
+    }
+
+    let write_urdf_inertial = |out: &mut String, bi: &BodyInertia| {
+        out.push_str("    <inertial>\n");
+        let _ = writeln!(out, "      <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>", bi.com.x, bi.com.y, bi.com.z);
+        let _ = writeln!(out, "      <mass value=\"{:.6}\"/>", bi.mass);
+        let _ = writeln!(
+            out,
+            "      <inertia ixx=\"{:.8e}\" ixy=\"{:.8e}\" ixz=\"{:.8e}\" iyy=\"{:.8e}\" iyz=\"{:.8e}\" izz=\"{:.8e}\"/>",
+            bi.inertia[0], bi.inertia[3], bi.inertia[4], bi.inertia[1], bi.inertia[5], bi.inertia[2]
+        );
+        out.push_str("    </inertial>\n");
+    };
+
+    let part_ids = m.used_part_ids();
+    if part_ids.len() > 1 {
+        let mut root_link: Option<String> = None;
+        for &pid in &part_ids {
+            let sub = m.extract_part_mesh(pid);
+            let lname = xml_escape(&sanitize_ident(&sub.name, &format!("part_{pid}")));
+            let mat_ref = sub
+                .tri_mat
+                .first()
+                .and_then(|&mi| mat_names_xml.get(mi as usize))
+                .or_else(|| mat_names_xml.first())
+                .map(|x| x.as_str())
+                .unwrap_or("asset_pbr");
+            let _ = writeln!(s, "  <link name=\"{lname}\">");
+            if let Some(p_bi) = phys.parts.iter().find(|p| p.name == sub.name) {
+                write_urdf_inertial(&mut s, p_bi);
+            }
+            s.push_str("    <visual>\n");
+            let _ = writeln!(s, "      <geometry><mesh filename=\"{mesh_prefix}{lname}.glb\"/></geometry>");
+            let _ = writeln!(s, "      <material name=\"{mat_ref}\"/>");
+            s.push_str("    </visual>\n");
+            if let Some(ref hr) = asset.hull_report {
+                for h in hr.hulls.iter().filter(|h| h.part_name.as_deref() == Some(sub.name.as_str())) {
+                    let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+                    let _ = writeln!(s, "    <collision name=\"{hname}\">");
+                    let _ = writeln!(s, "      <geometry><mesh filename=\"{mesh_prefix}{hname}.stl\"/></geometry>");
+                    s.push_str("    </collision>\n");
+                }
+            }
+            s.push_str("  </link>\n");
+            if let Some(ref parent) = root_link {
+                let _ = writeln!(s, "  <joint name=\"joint_{lname}\" type=\"fixed\">");
+                let _ = writeln!(s, "    <parent link=\"{parent}\"/>");
+                let _ = writeln!(s, "    <child link=\"{lname}\"/>");
+                s.push_str("    <origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n");
+                s.push_str("  </joint>\n");
+            } else {
+                root_link = Some(lname);
+            }
+        }
+    } else {
+        let mat_ref = mat_names_xml.first().map(|x| x.as_str()).unwrap_or("asset_pbr");
+        let _ = writeln!(s, "  <link name=\"{robot_name}\">");
+        write_urdf_inertial(&mut s, &phys.total);
+        s.push_str("    <visual>\n");
+        let _ = writeln!(s, "      <geometry><mesh filename=\"{mesh_prefix}{robot_name}.glb\"/></geometry>");
+        let _ = writeln!(s, "      <material name=\"{mat_ref}\"/>");
+        s.push_str("    </visual>\n");
+        if let Some(ref hr) = asset.hull_report {
+            for h in &hr.hulls {
+                let hname = xml_escape(&sanitize_ident(&h.name, "hull"));
+                let _ = writeln!(s, "    <collision name=\"{hname}\">");
+                let _ = writeln!(s, "      <geometry><mesh filename=\"{mesh_prefix}{hname}.stl\"/></geometry>");
+                s.push_str("    </collision>\n");
+            }
+        } else {
+            s.push_str("    <collision>\n");
+            let _ = writeln!(s, "      <geometry><mesh filename=\"{mesh_prefix}{robot_name}.stl\"/></geometry>");
+            s.push_str("    </collision>\n");
+        }
+        s.push_str("  </link>\n");
+    }
+
+    s.push_str("</robot>\n");
+    s
 }
 
 /// Export crisp 2×2 4-View Studio PNG (zero GPU, zero deps):
@@ -1072,20 +1990,35 @@ pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec
             [0.64, 0.74, 0.82],
         ];
 
-        let mut draw_tris = |verts: &[Vec3], tris: &[[usize; 3]], base_col: [f32; 3]| {
-            for &t in tris {
+        let mut draw_tris = |verts: &[Vec3], tris: &[[usize; 3]], base_col: [f32; 3], use_mesh_mats: bool| {
+            for (ti, &t) in tris.iter().enumerate() {
                 let a = verts[t[0]]; let b = verts[t[1]]; let c = verts[t[2]];
                 let n = (b - a).cross(c - a).norm();
                 if n.dot(forward) > 0.08 {
                     continue;
                 }
+                let tri_col = if use_mesh_mats {
+                    asset
+                        .mesh
+                        .tri_material(ti)
+                        .map(|pm| {
+                            [
+                                linear_to_srgb(pm.base_color[0] as f64) as f32,
+                                linear_to_srgb(pm.base_color[1] as f64) as f32,
+                                linear_to_srgb(pm.base_color[2] as f64) as f32,
+                            ]
+                        })
+                        .unwrap_or(base_col)
+                } else {
+                    base_col
+                };
                 let ndl = n.dot(light_dir).max(0.0);
                 let hemi = 0.34 + 0.22 * (n.z * 0.5 + 0.5);
                 let shade = (hemi + 0.66 * ndl).min(1.18) as f32;
                 let col = [
-                    (base_col[0] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                    (base_col[1] * shade * 255.0).clamp(0.0, 255.0) as u8,
-                    (base_col[2] * shade * 255.0).clamp(0.0, 255.0) as u8,
+                    (tri_col[0] * shade * 255.0).clamp(0.0, 255.0) as u8,
+                    (tri_col[1] * shade * 255.0).clamp(0.0, 255.0) as u8,
+                    (tri_col[2] * shade * 255.0).clamp(0.0, 255.0) as u8,
                 ];
                 raster_tri(rgb, zbuf, width, vx0, vy0, vx0 + vw, vy0 + vh, project(a), project(b), project(c), col);
             }
@@ -1094,12 +2027,12 @@ pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec
         if draw_hulls {
             if let Some(ref hr) = asset.hull_report {
                 for (hi, h) in hr.hulls.iter().enumerate() {
-                    draw_tris(&h.verts, &h.tris, PALETTE[hi % PALETTE.len()]);
+                    draw_tris(&h.verts, &h.tris, PALETTE[hi % PALETTE.len()], false);
                 }
                 return;
             }
         }
-        draw_tris(&asset.mesh.verts, &asset.mesh.tris, [0.72, 0.78, 0.86]);
+        draw_tris(&asset.mesh.verts, &asset.mesh.tris, [0.72, 0.78, 0.86], true);
     };
 
     let iso_fwd = Vec3::new(0.62, 0.54, -0.57).norm();
@@ -1292,7 +2225,15 @@ pub fn export_albedo_png(asset: &AssetState) -> Result<Vec<u8>, String> {
         .bake_report
         .as_ref()
         .and_then(|b| b.albedo_png.clone())
-        .ok_or_else(|| "no baked albedo map (requires source texture or vertex colors + `| bake_maps()`)".into())
+        .ok_or_else(|| "no baked albedo map (requires multi-material, texture, or vertex colors + `| bake_maps()`)".into())
+}
+
+pub fn export_orm_png(asset: &AssetState) -> Result<Vec<u8>, String> {
+    asset
+        .bake_report
+        .as_ref()
+        .and_then(|b| b.orm_png.clone())
+        .ok_or_else(|| "no baked ORM map (run `| bake_maps()` first)".into())
 }
 
 fn json_escape_str(s: &str) -> String {

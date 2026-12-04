@@ -10,6 +10,9 @@ pub mod ao_policy;
 pub mod bake;
 pub mod hull_policy;
 pub mod hull;
+pub mod physics;
+pub mod cad;
+pub mod voxel;
 pub mod png;
 pub mod io;
 
@@ -17,20 +20,25 @@ pub mod io;
 mod tests {
     use std::sync::Arc;
     use crate::bake::bake_pbr_maps;
-    use crate::hull::decompose_convex_hulls;
+    use crate::bvh::TriBvh;
+    use crate::cad::{align_principal, flatten_base, simplify_planar};
+    use crate::hull::{decompose_convex_hulls, decompose_convex_hulls_per_part};
     use crate::io::{
-        export_albedo_png, export_glb, export_godot_tscn, export_obj, export_stl_binary,
-        export_studio_png, export_svg_sheet, export_usda, parse_glb, parse_obj, parse_stl,
+        detect_mesh_format, export_albedo_png, export_glb, export_godot_tscn, export_mujoco_mjcf,
+        export_obj, export_orm_png, export_stl_binary, export_studio_png, export_svg_sheet,
+        export_urdf, export_usda, parse_glb, parse_obj, parse_stl,
     };
     use crate::math::Vec3;
-    use crate::mesh::{generate_scan_fixture, AssetState, Mesh, Texture2D};
+    use crate::mesh::{generate_scan_fixture, AssetState, Mesh, PbrMaterial, Texture2D};
+    use crate::physics::{compute_physics_report, infer_density_from_material};
     use crate::png::{decode_png, encode_png_rgb};
     use crate::remesh::remesh_isotropic;
     use crate::repair::{
         decimate_qem, fill_holes, fix_normals, normalize, prune_components, reorient_up,
-        repair_non_manifold, rotate_euler, weld,
+        repair_non_manifold, rotate_euler, weld, weld_ex,
     };
     use crate::uv::unwrap_and_pack_uvs;
+    use crate::voxel::voxel_remesh;
 
     #[test]
     fn messy_genai_statue_repairs_to_watertight_and_decimates_cleanly() {
@@ -79,6 +87,7 @@ mod tests {
             hull_report: Some(Arc::new(hr)),
             uv_report: Some(uv),
             bake_report: None,
+            physics_report: None,
         };
         let glb = export_glb(&asset, true);
         assert_eq!(&glb[0..4], b"glTF");
@@ -161,6 +170,7 @@ mod tests {
             hull_report: None,
             uv_report: Some(uv),
             bake_report: Some(Arc::new(br)),
+            physics_report: None,
         };
         let glb = export_glb(&asset, false);
         assert_eq!(&glb[0..4], b"glTF");
@@ -292,6 +302,7 @@ mod tests {
             hull_report: None,
             uv_report: Some(uv),
             bake_report: Some(Arc::new(br)),
+            physics_report: None,
         };
         let alb_png = export_albedo_png(&asset).unwrap();
         assert_eq!(&alb_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -386,5 +397,560 @@ mod tests {
         corrupt_png.extend_from_slice(b"IDAT");
         corrupt_png.extend_from_slice(&[0x78, 0x01, 0xFF, 0xFF, 0, 0, 0, 0]);
         assert!(decode_png(&corrupt_png).is_err());
+    }
+
+    #[test]
+    fn multi_material_pbr_preservation_and_packed_orm_bake_roundtrip() {
+        let mut high = generate_scan_fixture("statue", 5, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut high, 1e-4);
+        fix_normals(&mut high);
+        normalize(&mut high, Some(1.6), true, true);
+
+        // Assign two distinct Forma-style PBR materials by Z height: anodized_teal (metal) + rubber_grip (matte)
+        high.materials = vec![
+            PbrMaterial {
+                name: "anodized_teal".into(),
+                base_color: [0.18, 0.56, 0.60, 1.0],
+                metallic: 0.85,
+                roughness: 0.25,
+                emissive: [0.0, 0.0, 0.0],
+                albedo_tex: None,
+            },
+            PbrMaterial {
+                name: "rubber_grip".into(),
+                base_color: [0.08, 0.08, 0.09, 1.0],
+                metallic: 0.05,
+                roughness: 0.90,
+                emissive: [0.0, 0.0, 0.0],
+                albedo_tex: None,
+            },
+        ];
+        high.tri_mat = high
+            .tris
+            .iter()
+            .map(|&t| {
+                let cz = (high.verts[t[0]].z + high.verts[t[1]].z + high.verts[t[2]].z) / 3.0;
+                if cz < 0.8 { 0u16 } else { 1u16 }
+            })
+            .collect();
+        assert_eq!(high.used_material_count(), 2);
+
+        // 1) Unbaked multi-material GLB round-trip preserves names, baseColorFactor, metallic, roughness, tri_mat!
+        let unbaked_asset = AssetState {
+            mesh: high.clone(),
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+        };
+        let raw_glb = export_glb(&unbaked_asset, false);
+        let reloaded = parse_glb(&raw_glb, "reloaded_multi").unwrap();
+        assert_eq!(reloaded.used_material_count(), 2, "reloaded GLB must preserve both PBR materials");
+        let teal = reloaded.materials.iter().find(|m| m.name == "anodized_teal").expect("anodized_teal missing");
+        let rubber = reloaded.materials.iter().find(|m| m.name == "rubber_grip").expect("rubber_grip missing");
+        assert!((teal.metallic - 0.85).abs() < 1e-3 && (teal.roughness - 0.25).abs() < 1e-3);
+        assert!((teal.base_color[1] - 0.56).abs() < 1e-3);
+        assert!((rubber.metallic - 0.05).abs() < 1e-3 && (rubber.roughness - 0.90).abs() < 1e-3);
+
+        // 2) Geometry ops (remesh + QEM decimate + UV pack) preserve both materials and watertightness!
+        let mut low = reloaded.clone();
+        weld(&mut low, 1e-4);
+        remesh_isotropic(&mut low, 420, 2);
+        assert!(low.stats().watertight);
+        assert_eq!(low.used_material_count(), 2, "remesh must preserve multi-material assignments");
+        decimate_qem(&mut low, 220);
+        assert!(low.stats().watertight);
+        assert_eq!(low.used_material_count(), 2, "QEM decimate must preserve multi-material assignments");
+        let uv = unwrap_and_pack_uvs(&mut low, 45.0, 0.01);
+
+        // 3) Unbaked OBJ & USDA exports emit usemtl & UsdPreviewSurface + GeomSubset bindings
+        let unbaked_low = AssetState {
+            mesh: low.clone(),
+            high_mesh: Some(Arc::new(reloaded.clone())),
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: Some(uv.clone()),
+            bake_report: None,
+            physics_report: None,
+        };
+        let obj = export_obj(&unbaked_low);
+        assert!(obj.contains("usemtl anodized_teal") && obj.contains("usemtl rubber_grip"));
+        let usda = export_usda(&unbaked_low, 1.0);
+        assert!(usda.contains("UsdPreviewSurface") && usda.contains("GeomSubset"));
+        assert!(usda.contains("anodized_teal") && usda.contains("rubber_grip"));
+
+        // 4) Single-draw-call Packed ORM (`R=AO, G=Roughness, B=Metallic`) + multi-material Albedo bake
+        let br = bake_pbr_maps(&low, &reloaded, 64, 8).unwrap();
+        assert!(br.albedo_png.is_some(), "multi-material bake must generate albedo_png");
+        assert!(br.orm_png.is_some(), "bake must generate packed orm_png");
+
+        let baked_asset = AssetState {
+            mesh: low,
+            high_mesh: Some(Arc::new(reloaded)),
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: Some(uv),
+            bake_report: Some(Arc::new(br)),
+            physics_report: None,
+        };
+        let orm_bytes = export_orm_png(&baked_asset).unwrap();
+        let orm_img = decode_png(&orm_bytes).unwrap();
+        // Verify ORM pixels actually encode BOTH metallic/smooth teal (B>180, G<90) and matte rubber (B<40, G>200)
+        let mut saw_metal = false;
+        let mut saw_matte = false;
+        for px in orm_img.rgba.chunks_exact(4) {
+            if px[2] > 180 && px[1] < 90 { saw_metal = true; }
+            if px[2] < 40 && px[1] > 200 { saw_matte = true; }
+        }
+        assert!(saw_metal && saw_matte, "ORM texture must contain both metallic and matte regions");
+
+        let baked_glb = export_glb(&baked_asset, false);
+        let glb_str = String::from_utf8_lossy(&baked_glb);
+        assert!(glb_str.contains("\"baseColorTexture\""), "baked multi-material GLB must embed baseColorTexture");
+        assert!(glb_str.contains("\"metallicRoughnessTexture\""), "baked multi-material GLB must embed metallicRoughnessTexture (ORM)");
+        assert!(glb_str.contains("\"normalTexture\"") && glb_str.contains("\"occlusionTexture\""));
+    }
+
+    #[test]
+    fn multi_part_assembly_preserve_parts_and_per_part_hulls_roundtrip() {
+        // Build a 3-part touching assembly: concave arch `housing` + touching `lid` + `knob`
+        let mut housing = generate_scan_fixture("arch", 3, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut housing, 1e-4);
+        fix_normals(&mut housing);
+        normalize(&mut housing, Some(1.0), true, true);
+
+        let mut lid = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut lid, 1e-4);
+        fix_normals(&mut lid);
+        // Scale & rest `lid` directly flush on top of `housing` (z = 1.0) so touching seam tests weld isolation!
+        for v in &mut lid.verts {
+            v.x *= 0.6;
+            v.y *= 0.4;
+            v.z = (v.z + 1.0) * 0.08 + 1.0;
+        }
+
+        let mut knob = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut knob, 1e-4);
+        fix_normals(&mut knob);
+        for v in &mut knob.verts {
+            v.x *= 0.14;
+            v.y *= 0.14;
+            v.z = (v.z + 1.0) * 0.08 + 1.16;
+        }
+
+        let mut asm = Mesh::new("enclosure_asm");
+        asm.part_names = vec!["housing".into(), "lid".into(), "knob".into()];
+        asm.materials = vec![
+            PbrMaterial { name: "anodized_teal".into(), base_color: [0.18, 0.56, 0.60, 1.0], metallic: 0.75, roughness: 0.30, ..Default::default() },
+            PbrMaterial { name: "brushed_steel".into(), base_color: [0.76, 0.80, 0.86, 1.0], metallic: 0.92, roughness: 0.22, ..Default::default() },
+            PbrMaterial { name: "rubber_grip".into(), base_color: [0.08, 0.08, 0.09, 1.0], metallic: 0.05, roughness: 0.90, ..Default::default() },
+        ];
+        for (pid, part) in [(0u16, &housing), (1u16, &lid), (2u16, &knob)] {
+            let base = asm.verts.len();
+            asm.verts.extend_from_slice(&part.verts);
+            for &t in &part.tris {
+                asm.tris.push([base + t[0], base + t[1], base + t[2]]);
+                asm.tri_part.push(pid);
+                asm.tri_mat.push(pid);
+            }
+        }
+        assert_eq!(asm.used_part_count(), 3);
+
+        // Export multi-part GLB -> re-import via parse_glb and verify all 3 named parts survive!
+        let init_asset = AssetState {
+            mesh: asm,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+        };
+        let raw_glb = export_glb(&init_asset, false);
+        let mut reloaded = parse_glb(&raw_glb, "reloaded_asm").unwrap();
+        assert_eq!(reloaded.used_part_count(), 3, "parse_glb must preserve all 3 named sub-parts");
+        assert_eq!(reloaded.part_names, vec!["housing", "lid", "knob"]);
+
+        // Part-isolated weld keeps touching parts strictly separate (3 watertight components!)
+        weld_ex(&mut reloaded, 1e-4, true);
+        fix_normals(&mut reloaded);
+        let st = reloaded.stats();
+        assert!(st.watertight, "multi-part welded assembly must remain watertight: B={} NM={}", st.boundary_edges, st.non_manifold_edges);
+        assert_eq!(st.components, 3, "preserve_parts=true weld must not fuse touching parts");
+        assert_eq!(reloaded.used_part_count(), 3);
+
+        // Decimate + UV pack + per-part convex hull decomposition
+        decimate_qem(&mut reloaded, 220);
+        assert_eq!(reloaded.used_part_count(), 3);
+        let uv = unwrap_and_pack_uvs(&mut reloaded, 45.0, 0.01);
+        let hr = decompose_convex_hulls_per_part(&reloaded, 7, 0.08, 32);
+        assert!(hr.hulls.len() >= 3 && hr.hulls.len() <= 7);
+        assert!(hr.hulls.iter().any(|h| h.name.starts_with("UCX_housing_") && h.part_name.as_deref() == Some("housing")));
+        assert!(hr.hulls.iter().any(|h| h.name.starts_with("UCX_lid_") && h.part_name.as_deref() == Some("lid")));
+        assert!(hr.hulls.iter().any(|h| h.name.starts_with("UCX_knob_") && h.part_name.as_deref() == Some("knob")));
+
+        let final_asset = AssetState {
+            mesh: reloaded,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: Some(Arc::new(hr)),
+            uv_report: Some(uv),
+            bake_report: None,
+            physics_report: None,
+        };
+        let glb = export_glb(&final_asset, true);
+        let glb_s = String::from_utf8_lossy(&glb);
+        assert!(glb_s.contains("\"housing\"") && glb_s.contains("\"lid\"") && glb_s.contains("\"knob\""));
+        assert!(glb_s.contains("\"UCX_housing_01\"") && glb_s.contains("\"UCX_lid_01\"") && glb_s.contains("\"UCX_knob_01\""));
+
+        let usda = export_usda(&final_asset, 1.0);
+        assert!(usda.contains("def Xform \"housing\"") && usda.contains("def Xform \"lid\"") && usda.contains("def Xform \"knob\""));
+        assert!(usda.contains("UCX_lid_01"));
+
+        let tscn = export_godot_tscn(&final_asset);
+        assert!(tscn.contains("[node name=\"Asset\" type=\"Node3D\"]"));
+        assert!(tscn.contains("[node name=\"housing\" type=\"StaticBody3D\" parent=\".\"]"));
+        assert!(tscn.contains("[node name=\"lid\" type=\"StaticBody3D\" parent=\".\"]"));
+        assert!(tscn.contains("parent=\"lid\""));
+
+        let obj = export_obj(&final_asset);
+        assert!(obj.contains("o housing") && obj.contains("o lid") && obj.contains("o knob"));
+        let obj_rt = parse_obj(&obj, "obj_asm").unwrap();
+        assert_eq!(obj_rt.used_part_count(), 3);
+    }
+
+    #[test]
+    fn exact_polyhedral_inertia_matches_analytical_box_and_tipping_stability() {
+        // 1) Watertight rectangular solid: sx=2.0, sy=1.0, sz=0.5, density=2700 kg/m^3 (aluminum)
+        // Analytical volume = 1.0 m^3, mass = 2700.0 kg
+        // Ixx = m*(sy^2 + sz^2)/12 = 2700 * 1.25 / 12 = 281.25
+        // Iyy = m*(sx^2 + sz^2)/12 = 2700 * 4.25 / 12 = 956.25
+        // Izz = m*(sx^2 + sy^2)/12 = 2700 * 5.00 / 12 = 1125.00
+        let mut bx = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut bx, 1e-5);
+        fix_normals(&mut bx);
+        let bb = bx.aabb();
+        let sz = bb.size();
+        for v in &mut bx.verts {
+            v.x = (v.x - bb.min.x) / sz.x * 2.0 + 3.0; // offset center to (4.0, -1.5, 0.25) to test parallel-axis shift!
+            v.y = (v.y - bb.min.y) / sz.y * 1.0 - 2.0;
+            v.z = (v.z - bb.min.z) / sz.z * 0.5;
+        }
+        assert!(bx.stats().watertight);
+        assert_eq!(infer_density_from_material("anodized_aluminum"), 2700.0);
+        assert_eq!(infer_density_from_material("brushed_steel"), 7850.0);
+        assert_eq!(infer_density_from_material("rubber_grip"), 1150.0);
+
+        let phys = compute_physics_report(&bx, Some(2700.0), None);
+        let t = &phys.total;
+        assert!((t.volume - 1.0).abs() < 1e-5, "vol={}", t.volume);
+        assert!((t.mass - 2700.0).abs() < 1e-2, "mass={}", t.mass);
+        assert!((t.com.x - 4.0).abs() < 1e-5 && (t.com.y + 1.5).abs() < 1e-5 && (t.com.z - 0.25).abs() < 1e-5, "com={:?}", t.com);
+        assert!((t.inertia[0] - 281.25).abs() < 1e-2, "Ixx={}", t.inertia[0]);
+        assert!((t.inertia[1] - 956.25).abs() < 1e-2, "Iyy={}", t.inertia[1]);
+        assert!((t.inertia[2] - 1125.0).abs() < 1e-2, "Izz={}", t.inertia[2]);
+        assert!(t.inertia[3].abs() < 1e-3 && t.inertia[4].abs() < 1e-3 && t.inertia[5].abs() < 1e-3, "off-diag={:?}", &t.inertia[3..]);
+        assert!(phys.stable, "centered box must be stable");
+        assert!((phys.support_margin - 0.5).abs() < 1e-4, "expected support_margin=0.5, got {}", phys.support_margin);
+
+        // 2) Severe cantilever overhang: small grounded foot + massive heavy cantilevered arm -> unstable!
+        let mut foot = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut foot, 1e-5);
+        fix_normals(&mut foot);
+        for v in &mut foot.verts {
+            v.x = v.x * 0.10;
+            v.y = v.y * 0.10;
+            v.z = (v.z + 1.0) * 0.10; // z in [0, 0.20]
+        }
+        let mut arm = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut arm, 1e-5);
+        fix_normals(&mut arm);
+        for v in &mut arm.verts {
+            v.x = v.x * 0.50 + 0.80; // overhanging +X in [0.30, 1.30]
+            v.y = v.y * 0.20;
+            v.z = (v.z + 1.0) * 0.20 + 0.20; // z in [0.20, 0.60], off the ground!
+        }
+        let mut cant = Mesh::new("cantilever");
+        cant.verts.extend_from_slice(&foot.verts);
+        cant.tris.extend_from_slice(&foot.tris);
+        let base = cant.verts.len();
+        cant.verts.extend_from_slice(&arm.verts);
+        for &tri in &arm.tris {
+            cant.tris.push([base + tri[0], base + tri[1], base + tri[2]]);
+        }
+        let cant_phys = compute_physics_report(&cant, Some(1000.0), None);
+        assert!(!cant_phys.stable, "heavily cantilevered mesh must report unstable (margin={})", cant_phys.support_margin);
+        assert!(cant_phys.support_margin < -0.2, "expected negative support margin, got {}", cant_phys.support_margin);
+    }
+
+    #[test]
+    fn multipart_robotics_mjcf_urdf_and_usd_physics_export() {
+        // Two-part multi-material assembly: aluminum base + brushed_steel top block
+        let mut base_part = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut base_part, 1e-5);
+        fix_normals(&mut base_part);
+        let bbb = base_part.aabb();
+        let bsz = bbb.size();
+        for v in &mut base_part.verts {
+            v.x = ((v.x - bbb.min.x) / bsz.x - 0.5) * 0.4;
+            v.y = ((v.y - bbb.min.y) / bsz.y - 0.5) * 0.4;
+            v.z = (v.z - bbb.min.z) / bsz.z * 0.2; // 0.4 x 0.4 x 0.2 -> vol = 0.032 m^3
+        }
+        let mut top_part = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut top_part, 1e-5);
+        fix_normals(&mut top_part);
+        let tbb = top_part.aabb();
+        let tsz = tbb.size();
+        for v in &mut top_part.verts {
+            v.x = ((v.x - tbb.min.x) / tsz.x - 0.5) * 0.2;
+            v.y = ((v.y - tbb.min.y) / tsz.y - 0.5) * 0.2;
+            v.z = (v.z - tbb.min.z) / tsz.z * 0.2 + 0.2; // 0.2 x 0.2 x 0.2 -> vol = 0.008 m^3
+        }
+
+        let mut asm = Mesh::new("robot_base");
+        asm.part_names = vec!["chassis".into(), "turret".into()];
+        asm.materials = vec![
+            PbrMaterial { name: "anodized_aluminum".into(), base_color: [0.3, 0.5, 0.7, 1.0], metallic: 0.8, roughness: 0.3, ..Default::default() },
+            PbrMaterial { name: "brushed_steel".into(), base_color: [0.7, 0.7, 0.75, 1.0], metallic: 0.9, roughness: 0.2, ..Default::default() },
+        ];
+        for (pid, p) in [(0u16, &base_part), (1u16, &top_part)] {
+            let b = asm.verts.len();
+            asm.verts.extend_from_slice(&p.verts);
+            for &t in &p.tris {
+                asm.tris.push([b + t[0], b + t[1], b + t[2]]);
+                asm.tri_part.push(pid);
+                asm.tri_mat.push(pid);
+            }
+        }
+
+        // Auto-infer density from material names: chassis=2700 * 0.032 = 86.4 kg, turret=7850 * 0.008 = 62.8 kg -> total = 149.2 kg
+        let phys = compute_physics_report(&asm, None, None);
+        assert_eq!(phys.parts.len(), 2);
+        assert!((phys.parts[0].mass - 86.4).abs() < 0.05, "chassis mass={}", phys.parts[0].mass);
+        assert!((phys.parts[1].mass - 62.8).abs() < 0.05, "turret mass={}", phys.parts[1].mass);
+        assert!((phys.total.mass - 149.2).abs() < 0.1, "total mass={}", phys.total.mass);
+        assert!(phys.stable);
+
+        let hr = decompose_convex_hulls_per_part(&asm, 6, 0.08, 32);
+        let asset = AssetState {
+            mesh: asm,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: Some(Arc::new(hr)),
+            uv_report: None,
+            bake_report: None,
+            physics_report: Some(Arc::new(phys)),
+        };
+
+        let mjcf = export_mujoco_mjcf(&asset);
+        assert!(mjcf.contains("<mujoco model=\"robot_base\">"));
+        assert!(mjcf.contains("<body name=\"chassis\""));
+        assert!(mjcf.contains("<body name=\"turret\""));
+        assert!(mjcf.contains("fullinertia="));
+        assert!(mjcf.contains("mesh=\"chassis_vis\"") && mjcf.contains("mesh=\"turret_vis\""));
+        assert!(mjcf.contains("mesh=\"UCX_chassis_01\"") && mjcf.contains("mesh=\"UCX_turret_01\""));
+
+        let urdf = export_urdf(&asset, "robot_base");
+        assert!(urdf.contains("<robot name=\"robot_base\">"));
+        assert!(urdf.contains("<link name=\"chassis\">") && urdf.contains("<link name=\"turret\">"));
+        assert!(urdf.contains("<joint name=\"joint_turret\" type=\"fixed\">"));
+        assert!(urdf.contains("<inertia ixx="));
+
+        let usda = export_usda(&asset, 1.0);
+        assert!(usda.contains("PhysicsRigidBodyAPI") && usda.contains("PhysicsMassAPI"));
+        assert!(usda.contains("physics:mass = 86.400000"));
+        assert!(usda.contains("physics:mass = 62.800000"));
+        assert!(usda.contains("physics:diagonalInertia ="));
+        assert!(usda.contains("physics:principalAxes ="));
+    }
+
+    #[test]
+    fn scan_to_cad_align_principal_snaps_tilted_part_and_pca_organic() {
+        let mut bx = generate_scan_fixture("crate", 3, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut bx, 1e-5);
+        fix_normals(&mut bx);
+        let bb0 = bx.aabb();
+        let sz0 = bb0.size();
+        for v in &mut bx.verts {
+            v.x = ((v.x - bb0.min.x) / sz0.x - 0.5) * 2.0;
+            v.y = ((v.y - bb0.min.y) / sz0.y - 0.5) * 1.0;
+            v.z = ((v.z - bb0.min.z) / sz0.z - 0.5) * 0.5;
+        }
+        let orig_vol = bx.stats().signed_volume;
+        // Tilt arbitrarily off-axis!
+        rotate_euler(&mut bx, 22.0, -14.0, 37.0);
+        assert!(bx.aabb().size().z > 0.8, "tilted box AABB must be inflated");
+
+        let rep = align_principal(&mut bx, "z", "auto");
+        assert_eq!(rep.method, "faces");
+        assert!(rep.axis_aligned_area_ratio > 0.999, "aligned ratio={}", rep.axis_aligned_area_ratio);
+        let sz1 = bx.aabb().size();
+        assert!((sz1.x - 2.0).abs() < 1e-3 && (sz1.y - 1.0).abs() < 1e-3 && (sz1.z - 0.5).abs() < 1e-3, "aligned size={:?}", sz1);
+        let st = bx.stats();
+        assert!(st.watertight);
+        assert!((st.signed_volume - orig_vol).abs() < 1e-5);
+
+        // PCA fallback mode on organic statue preserves volume & watertightness
+        let mut st_m = generate_scan_fixture("statue", 5, 0.005, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut st_m, 1e-4);
+        fix_normals(&mut st_m);
+        let svol = st_m.stats().signed_volume;
+        rotate_euler(&mut st_m, 18.0, -12.0, 35.0);
+        let rep_pca = align_principal(&mut st_m, "z", "pca");
+        assert_eq!(rep_pca.method, "pca");
+        assert!(rep_pca.rotation_deg > 10.0);
+        assert!(st_m.stats().watertight);
+        assert!((st_m.stats().signed_volume - svol).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scan_to_cad_flatten_base_makes_round_statue_flat_and_stable() {
+        let mut m = generate_scan_fixture("statue", 5, 0.006, 2, 2, 0.1, 1.0).unwrap();
+        weld(&mut m, 1e-4);
+        prune_components(&mut m, Some(1), 0.01);
+        fix_normals(&mut m);
+        fill_holes(&mut m, 64);
+        normalize(&mut m, Some(1.6), true, true);
+        // Rounded noisy statue bottom starts statically unstable on a point contact!
+        assert!(!compute_physics_report(&m, Some(2700.0), None).stable);
+
+        let cap_tris = flatten_base(&mut m, 0.04, None);
+        assert!(cap_tris >= 4, "expected flat base cap tris, got {cap_tris}");
+        let st = m.stats();
+        assert!(st.watertight, "flatten_base must stay watertight: B={} NM={} WC={}", st.boundary_edges, st.non_manifold_edges, st.winding_conflicts);
+        assert!(st.grounded, "flatten_base must ground min.z == 0, got {}", st.bbox.min.z);
+        let flat_verts = m.verts.iter().filter(|v| v.z.abs() < 1e-9).count();
+        assert!(flat_verts >= 6, "expected >=6 dead-flat z=0 base vertices, got {flat_verts}");
+        let phys = compute_physics_report(&m, Some(2700.0), None);
+        assert!(phys.stable, "flattened statue must be statically stable, margin={}", phys.support_margin);
+        assert!(phys.support_margin > 0.05, "expected positive support margin, got {}", phys.support_margin);
+    }
+
+    #[test]
+    fn scan_to_cad_simplify_planar_collapses_subdivided_box_to_12_exact_tris() {
+        // 1) Heavily subdivided flat box -> exact 12 CAD triangles, 0.000% volume error!
+        let mut bx = generate_scan_fixture("crate", 5, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut bx, 1e-5);
+        fix_normals(&mut bx);
+        let orig_tris = bx.tris.len();
+        let orig_vol = bx.stats().signed_volume;
+        let orig_sz = bx.aabb().size();
+        assert!(orig_tris >= 200, "expected >=200 subdivided box tris, got {orig_tris}");
+
+        let removed = simplify_planar(&mut bx, 2.0, 1e-4);
+        assert!(removed > 180);
+        let st = bx.stats();
+        assert_eq!(st.tris, 12, "subdivided flat box should collapse to exact 12 CAD tris, got {}", st.tris);
+        assert!(st.watertight, "simplify_planar must preserve watertightness");
+        assert!((st.signed_volume - orig_vol).abs() < 1e-6, "volume drifted: {} vs {}", st.signed_volume, orig_vol);
+        let sz = bx.aabb().size();
+        assert!((sz.x - orig_sz.x).abs() < 1e-6 && (sz.y - orig_sz.y).abs() < 1e-6 && (sz.z - orig_sz.z).abs() < 1e-6);
+
+        // 2) Multi-material box preserves material seam cleanly without fusing materials!
+        let mut mb = generate_scan_fixture("crate", 4, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut mb, 1e-5);
+        fix_normals(&mut mb);
+        mb.materials = vec![
+            PbrMaterial { name: "mat_a".into(), ..Default::default() },
+            PbrMaterial { name: "mat_b".into(), ..Default::default() },
+        ];
+        let mid_z = mb.aabb().center().z;
+        mb.tri_mat = mb
+            .tris
+            .iter()
+            .map(|&t| {
+                let cz = (mb.verts[t[0]].z + mb.verts[t[1]].z + mb.verts[t[2]].z) / 3.0;
+                if cz < mid_z { 0u16 } else { 1u16 }
+            })
+            .collect();
+        let mb_orig_tris = mb.tris.len();
+        simplify_planar(&mut mb, 2.0, 1e-4);
+        assert!(mb.stats().watertight);
+        assert_eq!(mb.used_material_count(), 2);
+        assert!(mb.tris.len() < mb_orig_tris / 3, "multi-material flat box should simplify strongly: {} -> {}", mb_orig_tris, mb.tris.len());
+    }
+
+    #[test]
+    fn detect_mesh_format_identifies_glb_stl_and_obj_streams() {
+        let mut bx = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut bx, 1e-5);
+        fix_normals(&mut bx);
+        let asset = AssetState {
+            mesh: bx,
+            high_mesh: None,
+            lods: Arc::new(Vec::new()),
+            hull_report: None,
+            uv_report: None,
+            bake_report: None,
+            physics_report: None,
+        };
+        let glb = export_glb(&asset, false);
+        let stl = export_stl_binary(&asset.mesh);
+        let obj = export_obj(&asset);
+        assert_eq!(detect_mesh_format(&glb), Some("glb"));
+        assert_eq!(detect_mesh_format(&stl), Some("stl"));
+        assert_eq!(detect_mesh_format(obj.as_bytes()), Some("obj"));
+        assert_eq!(detect_mesh_format(b"solid test\nfacet normal 0 0 1\nendsolid\n"), Some("stl"));
+        assert_eq!(detect_mesh_format(b"random garbage"), None);
+    }
+
+    #[test]
+    fn voxel_remesh_eliminates_self_intersections_and_internal_cavities() {
+        // Construct a pathological GenAI soup: two overlapping intersecting solids + an inverted
+        // internal trapped cavity + 2 PBR materials!
+        let mut s1 = generate_scan_fixture("statue", 4, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut s1, 1e-4);
+        fix_normals(&mut s1);
+        normalize(&mut s1, Some(1.0), true, true);
+
+        let mut s2 = generate_scan_fixture("crate", 3, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut s2, 1e-4);
+        fix_normals(&mut s2);
+        for v in &mut s2.verts {
+            v.x = v.x * 0.55 + 0.25;
+            v.y = v.y * 0.55 + 0.05;
+            v.z = (v.z + 0.5) * 0.55 + 0.20;
+        }
+
+        // Trapped internal inverted cavity inside s1!
+        let mut inner = generate_scan_fixture("crate", 2, 0.0, 0, 0, 0.0, 1.0).unwrap();
+        weld(&mut inner, 1e-4);
+        for v in &mut inner.verts {
+            v.x *= 0.15;
+            v.y *= 0.15;
+            v.z = v.z * 0.15 + 0.50;
+        }
+        for t in &mut inner.tris {
+            t.swap(1, 2); // inverted normals!
+        }
+
+        let mut soup = Mesh::new("genai_soup");
+        soup.materials = vec![
+            PbrMaterial { name: "body_clay".into(), ..Default::default() },
+            PbrMaterial { name: "box_metal".into(), ..Default::default() },
+        ];
+        for (mid, part) in [(0u16, &s1), (1u16, &s2), (0u16, &inner)] {
+            let base = soup.verts.len();
+            soup.verts.extend_from_slice(&part.verts);
+            for &t in &part.tris {
+                soup.tris.push([base + t[0], base + t[1], base + t[2]]);
+                soup.tri_mat.push(mid);
+            }
+        }
+
+        let si_before = TriBvh::build(&soup).count_self_intersections(&soup, 100);
+        assert!(si_before >= 10, "overlapping soup must start with self-intersections, got {si_before}");
+        assert_eq!(soup.stats().components, 3);
+
+        // Voxel remesh turns it into a single watertight, 0-self-intersection outer manifold solid!
+        voxel_remesh(&mut soup, 48, 2, true);
+        let st = soup.stats();
+        assert!(st.watertight, "voxel_remesh must produce watertight mesh: B={} NM={} WC={}", st.boundary_edges, st.non_manifold_edges, st.winding_conflicts);
+        assert_eq!(st.components, 1, "internal trapped cavity must be erased -> 1 component, got {}", st.components);
+        let si_after = TriBvh::build(&soup).count_self_intersections(&soup, 20);
+        assert_eq!(si_after, 0, "voxel_remesh must eliminate all self-intersections, got {si_after}");
+        assert_eq!(soup.used_material_count(), 2, "voxel_remesh must preserve multi-material assignments via BVH transfer");
     }
 }

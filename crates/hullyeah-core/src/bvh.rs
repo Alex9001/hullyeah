@@ -112,6 +112,93 @@ impl TriBvh {
         self.nodes.is_empty()
     }
 
+    /// Count pairs of non-adjacent self-intersecting triangles via BVH AABB pruning +
+    /// exact edge-vs-triangle Möller–Trumbore piercing test.
+    /// Stops early once `max_limit` (if > 0) intersecting pairs are found.
+    pub fn count_self_intersections(&self, mesh: &Mesh, max_limit: usize) -> usize {
+        self.collect_self_intersections(mesh, max_limit, None)
+    }
+
+    /// Return all triangle indices participating in at least one non-adjacent self-intersection.
+    pub fn self_intersecting_tris(&self, mesh: &Mesh) -> Vec<usize> {
+        let mut hit = vec![false; mesh.tris.len()];
+        self.collect_self_intersections(mesh, 0, Some(&mut hit));
+        hit.into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| if b { Some(i) } else { None })
+            .collect()
+    }
+
+    fn collect_self_intersections(
+        &self,
+        mesh: &Mesh,
+        max_limit: usize,
+        mut mark: Option<&mut [bool]>,
+    ) -> usize {
+        if self.nodes.is_empty() || mesh.tris.len() < 2 {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut stack_buf: Vec<usize> = Vec::with_capacity(128);
+
+        for (ti, &t1) in mesh.tris.iter().enumerate() {
+            let a0 = mesh.verts[t1[0]];
+            let a1 = mesh.verts[t1[1]];
+            let a2 = mesh.verts[t1[2]];
+            let mut bb = Aabb::empty();
+            bb.expand(a0);
+            bb.expand(a1);
+            bb.expand(a2);
+
+            stack_buf.clear();
+            stack_buf.push(0);
+            while let Some(ni) = stack_buf.pop() {
+                let node = &self.nodes[ni];
+                if !aabb_overlaps(&node.aabb, &bb) {
+                    continue;
+                }
+                if node.count > 0 {
+                    for bt in &self.tris[node.start..node.start + node.count] {
+                        let tj = bt.tri_idx;
+                        if tj <= ti {
+                            continue;
+                        }
+                        if !aabb_overlaps(&bt.aabb, &bb) {
+                            continue;
+                        }
+                        let t2 = mesh.tris[tj];
+                        if t1[0] == t2[0]
+                            || t1[0] == t2[1]
+                            || t1[0] == t2[2]
+                            || t1[1] == t2[0]
+                            || t1[1] == t2[1]
+                            || t1[1] == t2[2]
+                            || t1[2] == t2[0]
+                            || t1[2] == t2[1]
+                            || t1[2] == t2[2]
+                        {
+                            continue;
+                        }
+                        if tri_tri_intersect_strict(a0, a1, a2, bt.v0, bt.v1, bt.v2) {
+                            count += 1;
+                            if let Some(ref mut m) = mark {
+                                m[ti] = true;
+                                m[tj] = true;
+                            }
+                            if max_limit > 0 && count >= max_limit {
+                                return count;
+                            }
+                        }
+                    }
+                } else {
+                    stack_buf.push(node.left);
+                    stack_buf.push(node.right);
+                }
+            }
+        }
+        count
+    }
+
     /// Exact closest point on the mesh: returns `(point, smooth_normal, tri_idx, dist_sq)`.
     pub fn closest_point(&self, p: Vec3) -> Option<(Vec3, Vec3, usize, f64)> {
         self.closest_point_bary(p).map(|(pt, n, ti, _, d2)| (pt, n, ti, d2))
@@ -449,7 +536,7 @@ fn ray_tri(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3, t_min: f64, t_ma
 }
 
 /// Exact closest point on triangle `(a, b, c)` returning `(point, bary_a, bary_b, bary_c)`.
-fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64, f64, f64) {
+pub fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64, f64, f64) {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -496,4 +583,76 @@ fn closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64, f64, f64
     let w = vc * denom;
     let u = 1.0 - v - w;
     (a + ab * v + ac * w, u, v, w)
+}
+
+#[inline]
+fn aabb_overlaps(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
+}
+
+/// Strict non-adjacent triangle-triangle intersection test (segment-vs-triangle piercing).
+/// Uses a small interior margin `1e-7` so flush touching boundaries never false-positive.
+fn tri_tri_intersect_strict(
+    a0: Vec3,
+    a1: Vec3,
+    a2: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+) -> bool {
+    // Quick plane-side rejection for B against plane(A)
+    let na = (a1 - a0).cross(a2 - a0);
+    let na_len = na.len();
+    if na_len < 1e-14 {
+        return false;
+    }
+    let eps_a = 1e-8 * na_len;
+    let db0 = (b0 - a0).dot(na);
+    let db1 = (b1 - a0).dot(na);
+    let db2 = (b2 - a0).dot(na);
+    if (db0 > eps_a && db1 > eps_a && db2 > eps_a) || (db0 < -eps_a && db1 < -eps_a && db2 < -eps_a) {
+        return false;
+    }
+
+    // Quick plane-side rejection for A against plane(B)
+    let nb = (b1 - b0).cross(b2 - b0);
+    let nb_len = nb.len();
+    if nb_len < 1e-14 {
+        return false;
+    }
+    let eps_b = 1e-8 * nb_len;
+    let da0 = (a0 - b0).dot(nb);
+    let da1 = (a1 - b0).dot(nb);
+    let da2 = (a2 - b0).dot(nb);
+    if (da0 > eps_b && da1 > eps_b && da2 > eps_b) || (da0 < -eps_b && da1 < -eps_b && da2 < -eps_b) {
+        return false;
+    }
+
+    // Check if any edge of A strictly pierces the interior of B, or vice versa
+    let seg_pierces = |p0: Vec3, p1: Vec3, t0: Vec3, t1: Vec3, t2: Vec3| -> bool {
+        let dir = p1 - p0;
+        if let Some((t, u, v)) = ray_tri(p0, dir, t0, t1, t2, 1e-6, 1.0 - 1e-6) {
+            let _ = t;
+            u > 1e-6 && v > 1e-6 && (u + v) < 1.0 - 1e-6
+        } else {
+            false
+        }
+    };
+
+    if seg_pierces(a0, a1, b0, b1, b2)
+        || seg_pierces(a1, a2, b0, b1, b2)
+        || seg_pierces(a2, a0, b0, b1, b2)
+        || seg_pierces(b0, b1, a0, a1, a2)
+        || seg_pierces(b1, b2, a0, a1, a2)
+        || seg_pierces(b2, b0, a0, a1, a2)
+    {
+        return true;
+    }
+
+    false
 }

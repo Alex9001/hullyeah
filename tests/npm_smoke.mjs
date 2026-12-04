@@ -18,9 +18,11 @@ statue = scan_fixture("statue", subdiv=6, noise=0.006, holes=4, floaters=5, flip
   | uv_pack(angle=45, margin=0.01)
   | bake_maps(res=128, samples=16, ao="sdf")
   | decompose(max_hulls=6, concavity=0.10, max_verts=32)
+  | physics(density=2700)
 
 assert watertight
 assert grounded
+assert mass > 100
 assert components == 1
 assert tris <= 320
 assert hulls <= 6
@@ -50,10 +52,19 @@ assert.deepEqual([...aoBytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 const usdaBytes = await exportAsset(script, "usda");
 const usdaText = new TextDecoder().decode(usdaBytes);
 assert.ok(usdaText.includes("PhysicsMeshCollisionAPI"));
+assert.ok(usdaText.includes("PhysicsMassAPI"));
 assert.ok(usdaText.includes('def Mesh "LOD1"'));
 
 const tscnBytes = await exportAsset(script, "tscn");
 assert.ok(new TextDecoder().decode(tscnBytes).includes("ConvexPolygonShape3D"));
+
+const mjcfBytes = await exportAsset(script, "mjcf");
+const mjcfText = new TextDecoder().decode(mjcfBytes);
+assert.ok(mjcfText.includes("<mujoco ") && mjcfText.includes("fullinertia="));
+
+const urdfBytes = await exportAsset(script, "urdf");
+const urdfText = new TextDecoder().decode(urdfBytes);
+assert.ok(urdfText.includes("<robot ") && urdfText.includes("<inertia ixx="));
 
 const svgBytes = await exportAsset(script, "svg");
 assert.ok(new TextDecoder().decode(svgBytes).startsWith("<svg"));

@@ -125,6 +125,9 @@ fn unwrap_with_precomputed(
     let total_area: f64 = areas.iter().sum();
 
     // Build triangle adjacency (optionally carrying learned `int8` per-edge seam probability)
+    // Never merge adjacent triangles across different PBR materials or named assembly sub-parts!
+    let has_mats = mesh.has_materials();
+    let has_parts = mesh.has_parts();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     if cfg.seam_blend > 0.0 {
         let mut v_deg = vec![0usize; mesh.verts.len()];
@@ -141,6 +144,11 @@ fn unwrap_with_precomputed(
         let bb_sz = bb.size();
         for (&(u, v), ts) in edge_tris {
             if ts.len() == 2 {
+                if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
+                    || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])
+                {
+                    continue;
+                }
                 let ef = extract_edge_seam_features(
                     mesh, u, v, ts[0], ts[1], normals, areas, &v_deg, bb.min, bb_sz, mean_e,
                 );
@@ -152,6 +160,11 @@ fn unwrap_with_precomputed(
     } else {
         for ts in edge_tris.values() {
             if ts.len() == 2 {
+                if (has_mats && mesh.tri_mat[ts[0]] != mesh.tri_mat[ts[1]])
+                    || (has_parts && mesh.tri_part[ts[0]] != mesh.tri_part[ts[1]])
+                {
+                    continue;
+                }
                 adj[ts[0]].push((ts[1], 0.0));
                 adj[ts[1]].push((ts[0], 0.0));
             }

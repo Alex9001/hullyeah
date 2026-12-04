@@ -4,12 +4,12 @@
 //! distance field + 4-tap SDF cone occlusion + 1-Lipschitz empty-sphere skip + short-range Contact BVH),
 //! eliminating Monte Carlo grain while running dramatically faster than brute-force hemisphere raytracing.
 
-use std::collections::HashMap;
 use crate::ao_policy::{extract_ao_features, predict_sdf_ao};
 use crate::bvh::TriBvh;
 use crate::io::encode_png;
 use crate::math::{Aabb, Vec2, Vec3};
 use crate::mesh::{BakeReport, Mesh};
+use crate::parallel::{fx_map, par_chunks_mut, par_ranges};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AoMode {
@@ -88,35 +88,38 @@ impl SdfGrid {
             }
         }
 
-        // Exact 3-pass separable Felzenszwalb-Huttenlocher 1D squared Euclidean Distance Transform
-        let max_d = nx.max(ny).max(nz);
-        let mut f_buf = vec![0.0f32; max_d];
-        let mut out_buf = vec![0.0f32; max_d];
-        let mut v_idx = vec![0usize; max_d];
-        let mut z_dom = vec![0.0f32; max_d + 1];
+        // Pass 1 (X) + Pass 2 (Y) fused per Z-slice in parallel (lock-free, cache-hot!)
+        let slice_sz = nx * ny;
+        par_chunks_mut(&mut d2, slice_sz, 4, |_z0, _z1, z_slices| {
+            let max_xy = nx.max(ny);
+            let mut f_buf = vec![0.0f32; max_xy];
+            let mut out_buf = vec![0.0f32; max_xy];
+            let mut v_idx = vec![0usize; max_xy];
+            let mut z_dom = vec![0.0f32; max_xy + 1];
 
-        // Pass 1: X
-        for z in 0..nz {
-            for y in 0..ny {
-                let row = (z * ny + y) * nx;
-                f_buf[..nx].copy_from_slice(&d2[row..row + nx]);
-                edt_1d(&f_buf[..nx], &mut out_buf[..nx], &mut v_idx, &mut z_dom);
-                d2[row..row + nx].copy_from_slice(&out_buf[..nx]);
-            }
-        }
-        // Pass 2: Y
-        for z in 0..nz {
-            for x in 0..nx {
+            for slice in z_slices.chunks_exact_mut(slice_sz) {
                 for y in 0..ny {
-                    f_buf[y] = d2[(z * ny + y) * nx + x];
+                    let row = y * nx;
+                    f_buf[..nx].copy_from_slice(&slice[row..row + nx]);
+                    edt_1d(&f_buf[..nx], &mut out_buf[..nx], &mut v_idx, &mut z_dom);
+                    slice[row..row + nx].copy_from_slice(&out_buf[..nx]);
                 }
-                edt_1d(&f_buf[..ny], &mut out_buf[..ny], &mut v_idx, &mut z_dom);
-                for y in 0..ny {
-                    d2[(z * ny + y) * nx + x] = out_buf[y];
+                for x in 0..nx {
+                    for y in 0..ny {
+                        f_buf[y] = slice[y * nx + x];
+                    }
+                    edt_1d(&f_buf[..ny], &mut out_buf[..ny], &mut v_idx, &mut z_dom);
+                    for y in 0..ny {
+                        slice[y * nx + x] = out_buf[y];
+                    }
                 }
             }
-        }
-        // Pass 3: Z
+        });
+        // Pass 3: Z (fast contiguous pass)
+        let mut f_buf = vec![0.0f32; nz];
+        let mut out_buf = vec![0.0f32; nz];
+        let mut v_idx = vec![0usize; nz];
+        let mut z_dom = vec![0.0f32; nz + 1];
         for y in 0..ny {
             for x in 0..nx {
                 for z in 0..nz {
@@ -296,187 +299,260 @@ pub fn bake_pbr_maps_with_mode(
     let bake_albedo = ((high.albedo_tex.is_some() || has_mat_tex) && high.has_uvs())
         || high.has_colors()
         || has_multi_mat;
-    let mut albedo_rgb = if bake_albedo {
-        let mut buf = vec![0u8; w * h * 3];
-        for p in buf.chunks_exact_mut(3) {
-            p[0] = 189;
-            p[1] = 199;
-            p[2] = 214;
-        }
-        Some(buf)
-    } else {
-        None
-    };
-
-    // Always bake glTF 2.0 Packed ORM map (`R = AO`, `G = Roughness`, `B = Metallic`)
-    let mut orm_rgb = vec![0u8; w * h * 3];
-    for p in orm_rgb.chunks_exact_mut(3) {
-        p[0] = 255;
-        p[1] = 153; // default roughness 0.6
-        p[2] = 26;  // default metallic 0.1
-    }
-
-    // Hemisphere directions are only needed for brute-force Raytrace mode; FastSdf uses zero-ray int8 Multi-Cone SDF-AO!
     let hemi_dirs = if ao_mode == AoMode::Raytrace {
         fibonacci_cosine_hemisphere(samples)
     } else {
         Vec::new()
     };
-
-    let mut norm_rgb = vec![128u8; w * h * 3];
-    for p in norm_rgb.chunks_exact_mut(3) {
-        p[0] = 128;
-        p[1] = 128;
-        p[2] = 255;
+    // Precompute UV-space triangle descriptors once so scanline bands bake lock-free in parallel!
+    struct BakeTri {
+        ti: usize,
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        n0: Vec3,
+        n1: Vec3,
+        n2: Vec3,
+        t0: Vec3,
+        t1: Vec3,
+        t2: Vec3,
+        h0: f64,
+        h1: f64,
+        h2: f64,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        inv_denom: f64,
+        min_x: usize,
+        max_x: usize,
+        min_y: usize,
+        max_y: usize,
     }
-    let mut ao_rgb = vec![255u8; w * h * 3];
-    let mut mask = vec![false; w * h];
 
-    let mut baked_texels = 0usize;
-    let mut ao_sum = 0.0_f64;
-    let mut normal_delta_deg_sum = 0.0_f64;
-
+    let mut btris = Vec::with_capacity(low.tris.len());
     for (ti, &t) in low.tris.iter().enumerate() {
-        let p0 = low.verts[t[0]];
-        let p1 = low.verts[t[1]];
-        let p2 = low.verts[t[2]];
-
-        let n0 = low_vnorms[t[0]];
-        let n1 = low_vnorms[t[1]];
-        let n2 = low_vnorms[t[2]];
-
-        let (t0, h0) = corner_tangents[ti][0];
-        let (t1, h1) = corner_tangents[ti][1];
-        let (t2, h2) = corner_tangents[ti][2];
-
-        // glTF UV coordinates: u = uv.x, v_gltf = 1.0 - uv.y (matches PNG row 0 at top)
         let uv_raw = low.uvs[ti];
-        let uv0 = Vec2::new(uv_raw[0].x, 1.0 - uv_raw[0].y);
-        let uv1 = Vec2::new(uv_raw[1].x, 1.0 - uv_raw[1].y);
-        let uv2 = Vec2::new(uv_raw[2].x, 1.0 - uv_raw[2].y);
-
-        let x0 = uv0.x * w as f64;
-        let y0 = uv0.y * h as f64;
-        let x1 = uv1.x * w as f64;
-        let y1 = uv1.y * h as f64;
-        let x2 = uv2.x * w as f64;
-        let y2 = uv2.y * h as f64;
-
-        let min_x = (x0.min(x1).min(x2).floor() as isize).clamp(0, (w - 1) as isize) as usize;
-        let max_x = (x0.max(x1).max(x2).ceil() as isize).clamp(0, (w - 1) as isize) as usize;
-        let min_y = (y0.min(y1).min(y2).floor() as isize).clamp(0, (h - 1) as isize) as usize;
-        let max_y = (y0.max(y1).max(y2).ceil() as isize).clamp(0, (h - 1) as isize) as usize;
-
+        let x0 = uv_raw[0].x * w as f64;
+        let y0 = (1.0 - uv_raw[0].y) * h as f64;
+        let x1 = uv_raw[1].x * w as f64;
+        let y1 = (1.0 - uv_raw[1].y) * h as f64;
+        let x2 = uv_raw[2].x * w as f64;
+        let y2 = (1.0 - uv_raw[2].y) * h as f64;
         let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
         if denom.abs() < 1e-10 {
             continue;
         }
-        let inv_denom = 1.0 / denom;
+        let min_x = (x0.min(x1).min(x2).floor() as isize).clamp(0, (w - 1) as isize) as usize;
+        let max_x = (x0.max(x1).max(x2).ceil() as isize).clamp(0, (w - 1) as isize) as usize;
+        let min_y = (y0.min(y1).min(y2).floor() as isize).clamp(0, (h - 1) as isize) as usize;
+        let max_y = (y0.max(y1).max(y2).ceil() as isize).clamp(0, (h - 1) as isize) as usize;
+        let (t0, h0) = corner_tangents[ti][0];
+        let (t1, h1) = corner_tangents[ti][1];
+        let (t2, h2) = corner_tangents[ti][2];
+        btris.push(BakeTri {
+            ti,
+            p0: low.verts[t[0]],
+            p1: low.verts[t[1]],
+            p2: low.verts[t[2]],
+            n0: low_vnorms[t[0]],
+            n1: low_vnorms[t[1]],
+            n2: low_vnorms[t[2]],
+            t0,
+            t1,
+            t2,
+            h0,
+            h1,
+            h2,
+            x0,
+            y0,
+            x1,
+            y1,
+            x2,
+            y2,
+            inv_denom: 1.0 / denom,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        });
+    }
 
-        for py in min_y..=max_y {
-            let cy = py as f64 + 0.5;
-            for px in min_x..=max_x {
-                let cx = px as f64 + 0.5;
-                let w0 = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) * inv_denom;
-                let w1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) * inv_denom;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                    continue;
-                }
+    // Parallel horizontal scanline-band baking (100% lock-free, bit-exact deterministic!)
+    let bands = par_ranges(h, 16, |ys, ye| {
+        let bh = ye - ys;
+        let n_px = bh * w;
+        let mut l_norm = vec![128u8; n_px * 3];
+        for p in l_norm.chunks_exact_mut(3) {
+            p[0] = 128;
+            p[1] = 128;
+            p[2] = 255;
+        }
+        let mut l_ao = vec![255u8; n_px * 3];
+        let mut l_orm = vec![0u8; n_px * 3];
+        for p in l_orm.chunks_exact_mut(3) {
+            p[0] = 255;
+            p[1] = 153;
+            p[2] = 26;
+        }
+        let mut l_alb = if bake_albedo {
+            let mut buf = vec![0u8; n_px * 3];
+            for p in buf.chunks_exact_mut(3) {
+                p[0] = 189;
+                p[1] = 199;
+                p[2] = 214;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let mut l_mask = vec![false; n_px];
+        let mut l_baked = 0usize;
+        let mut l_ao_sum = 0.0_f64;
+        let mut l_nrm_sum = 0.0_f64;
 
-                let idx = py * w + px;
-                let pos = p0 * w0 + p1 * w1 + p2 * w2;
-                let n_low_raw = n0 * w0 + n1 * w1 + n2 * w2;
-                let n_low = if n_low_raw.len_sq() > 1e-18 { n_low_raw.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
-
-                // Interpolated vertex tangent frame (exact match to glTF vertex shader TANGENT VEC4!)
-                let t_interp = t0 * w0 + t1 * w1 + t2 * w2;
-                let t_orth = t_interp - n_low * n_low.dot(t_interp);
-                let t_vec = if t_orth.len_sq() > 1e-14 {
-                    t_orth.norm()
-                } else {
-                    let up = if n_low.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-                    up.cross(n_low).norm()
-                };
-                let handedness = if h0 * w0 + h1 * w1 + h2 * w2 < 0.0 { -1.0 } else { 1.0 };
-                let b_vec = n_low.cross(t_vec) * handedness;
-
-                // Cage-free high-to-low surface projection (returns hit triangle & barycentrics for albedo transfer)
-                let (p_hi, n_hi, hi_hit) = project_to_high_bary(&bvh, pos, n_low, max_ray_dist);
-
-                // Tangent-space normal map encoding
-                let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
-                let ts_y = n_hi.dot(b_vec).clamp(-1.0, 1.0);
-                let ts_z = n_hi.dot(n_low).clamp(-1.0, 1.0);
-                let ts_len = (ts_x * ts_x + ts_y * ts_y + ts_z * ts_z).sqrt().max(1e-8);
-                let nx = ts_x / ts_len;
-                let ny = ts_y / ts_len;
-                let nz = ts_z / ts_len;
-
-                norm_rgb[idx * 3] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                norm_rgb[idx * 3 + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                norm_rgb[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-
-                // Optional Albedo / Color transfer from `high` onto low-poly UV atlas
-                if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut albedo_rgb, hi_hit) {
-                    let col = sample_high_albedo(high, hi_ti, hb);
-                    alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-
-                // Ambient Occlusion: Noise-free int8 Multi-Cone SDF-AO Calibrator (default) or full BVH raytrace
-                let ao = if let Some(ref sdf) = sdf_opt {
-                    let feat = extract_ao_features(sdf, &bb, p_hi, n_hi, n_low, ao_radius);
-                    predict_sdf_ao(&feat)
-                } else {
-                    // Brute-force Monte Carlo hemisphere BVH raytracing
-                    let ao_orig = p_hi + n_hi * ray_eps;
-                    let up = if n_hi.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-                    let ao_t = up.cross(n_hi).norm();
-                    let ao_b = n_hi.cross(ao_t).norm();
-                    let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f64
-                        * (std::f64::consts::TAU / 65536.0);
-                    let (ss, cs) = spin.sin_cos();
-                    let mut hits = 0usize;
-                    for d in &hemi_dirs {
-                        let rx = d.x * cs - d.y * ss;
-                        let ry = d.x * ss + d.y * cs;
-                        let world_dir = (ao_t * rx + ao_b * ry + n_hi * d.z).norm();
-                        if bvh.any_hit(ao_orig, world_dir, ray_eps * 0.5, ao_radius) {
-                            hits += 1;
-                        }
+        for bt in &btris {
+            if bt.max_y < ys || bt.min_y >= ye {
+                continue;
+            }
+            let py0 = bt.min_y.max(ys);
+            let py1 = bt.max_y.min(ye - 1);
+            for py in py0..=py1 {
+                let cy = py as f64 + 0.5;
+                let row_off = (py - ys) * w;
+                for px in bt.min_x..=bt.max_x {
+                    let cx = px as f64 + 0.5;
+                    let w0 = ((bt.y1 - bt.y2) * (cx - bt.x2) + (bt.x2 - bt.x1) * (cy - bt.y2)) * bt.inv_denom;
+                    let w1 = ((bt.y2 - bt.y0) * (cx - bt.x2) + (bt.x0 - bt.x2) * (cy - bt.y2)) * bt.inv_denom;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        continue;
                     }
-                    1.0 - (hits as f64 / hemi_dirs.len() as f64)
-                };
 
-                let ao_u8 = (ao.clamp(0.0, 1.0) * 255.0).round() as u8;
-                ao_rgb[idx * 3] = ao_u8;
-                ao_rgb[idx * 3 + 1] = ao_u8;
-                ao_rgb[idx * 3 + 2] = ao_u8;
+                    let idx = row_off + px;
+                    let pos = bt.p0 * w0 + bt.p1 * w1 + bt.p2 * w2;
+                    let n_low_raw = bt.n0 * w0 + bt.n1 * w1 + bt.n2 * w2;
+                    let n_low = if n_low_raw.len_sq() > 1e-18 {
+                        n_low_raw.norm()
+                    } else {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    };
 
-                // Packed glTF 2.0 ORM: R = AO, G = Roughness, B = Metallic
-                let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
-                    high.tri_material(hi_ti)
-                        .map(|m| (m.roughness as f64, m.metallic as f64))
-                        .unwrap_or((0.6, 0.1))
-                } else {
-                    low.tri_material(ti)
-                        .map(|m| (m.roughness as f64, m.metallic as f64))
-                        .unwrap_or((0.6, 0.1))
-                };
-                orm_rgb[idx * 3] = ao_u8;
-                orm_rgb[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
-                orm_rgb[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let t_interp = bt.t0 * w0 + bt.t1 * w1 + bt.t2 * w2;
+                    let t_orth = t_interp - n_low * n_low.dot(t_interp);
+                    let t_vec = if t_orth.len_sq() > 1e-14 {
+                        t_orth.norm()
+                    } else {
+                        let up = if n_low.z.abs() < 0.9 {
+                            Vec3::new(0.0, 0.0, 1.0)
+                        } else {
+                            Vec3::new(1.0, 0.0, 0.0)
+                        };
+                        up.cross(n_low).norm()
+                    };
+                    let handedness = if bt.h0 * w0 + bt.h1 * w1 + bt.h2 * w2 < 0.0 { -1.0 } else { 1.0 };
+                    let b_vec = n_low.cross(t_vec) * handedness;
 
-                if !mask[idx] {
-                    mask[idx] = true;
-                    baked_texels += 1;
-                    ao_sum += ao;
-                    normal_delta_deg_sum += nz.clamp(-1.0, 1.0).acos().to_degrees();
+                    let (p_hi, n_hi, hi_hit) = project_to_high_bary(&bvh, pos, n_low, max_ray_dist);
+
+                    let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
+                    let ts_y = n_hi.dot(b_vec).clamp(-1.0, 1.0);
+                    let ts_z = n_hi.dot(n_low).clamp(-1.0, 1.0);
+                    let ts_len = (ts_x * ts_x + ts_y * ts_y + ts_z * ts_z).sqrt().max(1e-8);
+                    let nx = ts_x / ts_len;
+                    let ny = ts_y / ts_len;
+                    let nz = ts_z / ts_len;
+
+                    l_norm[idx * 3] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    l_norm[idx * 3 + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    l_norm[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                    if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut l_alb, hi_hit) {
+                        let col = sample_high_albedo(high, hi_ti, hb);
+                        alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+
+                    let ao = if let Some(ref sdf) = sdf_opt {
+                        let feat = extract_ao_features(sdf, &bb, p_hi, n_hi, n_low, ao_radius);
+                        predict_sdf_ao(&feat)
+                    } else {
+                        let ao_orig = p_hi + n_hi * ray_eps;
+                        let up = if n_hi.z.abs() < 0.9 {
+                            Vec3::new(0.0, 0.0, 1.0)
+                        } else {
+                            Vec3::new(1.0, 0.0, 0.0)
+                        };
+                        let ao_t = up.cross(n_hi).norm();
+                        let ao_b = n_hi.cross(ao_t).norm();
+                        let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f64
+                            * (std::f64::consts::TAU / 65536.0);
+                        let (ss, cs) = spin.sin_cos();
+                        let mut hits = 0usize;
+                        for d in &hemi_dirs {
+                            let rx = d.x * cs - d.y * ss;
+                            let ry = d.x * ss + d.y * cs;
+                            let world_dir = (ao_t * rx + ao_b * ry + n_hi * d.z).norm();
+                            if bvh.any_hit(ao_orig, world_dir, ray_eps * 0.5, ao_radius) {
+                                hits += 1;
+                            }
+                        }
+                        1.0 - (hits as f64 / hemi_dirs.len() as f64)
+                    };
+
+                    let ao_u8 = (ao.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    l_ao[idx * 3] = ao_u8;
+                    l_ao[idx * 3 + 1] = ao_u8;
+                    l_ao[idx * 3 + 2] = ao_u8;
+
+                    let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
+                        high.tri_material(hi_ti)
+                            .map(|m| (m.roughness as f64, m.metallic as f64))
+                            .unwrap_or((0.6, 0.1))
+                    } else {
+                        low.tri_material(bt.ti)
+                            .map(|m| (m.roughness as f64, m.metallic as f64))
+                            .unwrap_or((0.6, 0.1))
+                    };
+                    l_orm[idx * 3] = ao_u8;
+                    l_orm[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    l_orm[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                    if !l_mask[idx] {
+                        l_mask[idx] = true;
+                        l_baked += 1;
+                        l_ao_sum += ao;
+                        l_nrm_sum += nz.clamp(-1.0, 1.0).acos().to_degrees();
+                    }
                 }
             }
         }
+        (l_norm, l_ao, l_orm, l_alb, l_mask, l_baked, l_ao_sum, l_nrm_sum)
+    });
+
+    let mut norm_rgb = Vec::with_capacity(w * h * 3);
+    let mut ao_rgb = Vec::with_capacity(w * h * 3);
+    let mut orm_rgb = Vec::with_capacity(w * h * 3);
+    let mut albedo_rgb = if bake_albedo { Some(Vec::with_capacity(w * h * 3)) } else { None };
+    let mut mask = Vec::with_capacity(w * h);
+    let mut baked_texels = 0usize;
+    let mut ao_sum = 0.0_f64;
+    let mut normal_delta_deg_sum = 0.0_f64;
+
+    for (ln, la, lo, lalb, lm, lb, lao_s, lnrm_s) in bands {
+        norm_rgb.extend_from_slice(&ln);
+        ao_rgb.extend_from_slice(&la);
+        orm_rgb.extend_from_slice(&lo);
+        if let (Some(ref mut dst), Some(src)) = (&mut albedo_rgb, lalb) {
+            dst.extend_from_slice(&src);
+        }
+        mask.extend_from_slice(&lm);
+        baked_texels += lb;
+        ao_sum += lao_s;
+        normal_delta_deg_sum += lnrm_s;
     }
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
@@ -491,10 +567,27 @@ pub fn bake_pbr_maps_with_mode(
         8,
     );
 
-    let normal_png = encode_png(res, res, &norm_rgb);
-    let ao_png = encode_png(res, res, &ao_rgb);
-    let orm_png = Some(encode_png(res, res, &orm_rgb));
-    let albedo_png = albedo_rgb.as_ref().map(|buf| encode_png(res, res, buf));
+    // Parallel PNG compression across the 3-4 baked texture maps on native targets!
+    #[cfg(not(target_arch = "wasm32"))]
+    let (normal_png, ao_png, orm_png, albedo_png) = std::thread::scope(|s| {
+        let h_nrm = s.spawn(|| encode_png(res, res, &norm_rgb));
+        let h_ao = s.spawn(|| encode_png(res, res, &ao_rgb));
+        let h_orm = s.spawn(|| encode_png(res, res, &orm_rgb));
+        let h_alb = albedo_rgb.as_ref().map(|buf| s.spawn(move || encode_png(res, res, buf)));
+        (
+            h_nrm.join().unwrap(),
+            h_ao.join().unwrap(),
+            Some(h_orm.join().unwrap()),
+            h_alb.map(|h| h.join().unwrap()),
+        )
+    });
+    #[cfg(target_arch = "wasm32")]
+    let (normal_png, ao_png, orm_png, albedo_png) = (
+        encode_png(res, res, &norm_rgb),
+        encode_png(res, res, &ao_rgb),
+        Some(encode_png(res, res, &orm_rgb)),
+        albedo_rgb.as_ref().map(|buf| encode_png(res, res, buf)),
+    );
     let denom_t = baked_texels.max(1) as f64;
 
     Ok(BakeReport {
@@ -602,7 +695,7 @@ pub(crate) fn compute_seam_tangents(
     tri_uvs: &[[Vec2; 3]],
     v_norms: &[Vec3],
 ) -> Vec<[(Vec3, f64); 3]> {
-    let mut key_map: HashMap<(usize, i32, i32), usize> = HashMap::with_capacity(verts.len() * 2);
+    let mut key_map = fx_map::<(usize, i32, i32), usize>(verts.len() * 2);
     let mut acc_t: Vec<Vec3> = Vec::new();
     let mut acc_b: Vec<Vec3> = Vec::new();
     let mut acc_n: Vec<Vec3> = Vec::new();
@@ -693,6 +786,7 @@ fn fibonacci_cosine_hemisphere(n: usize) -> Vec<Vec3> {
     dirs
 }
 
+/// Frontier-only multi-source BFS gutter dilation (O(boundary pixels), zero full-image copies!).
 fn dilate_gutter(
     norm: &mut [u8],
     ao: &mut [u8],
@@ -703,86 +797,130 @@ fn dilate_gutter(
     h: usize,
     passes: usize,
 ) {
-    let mut next_norm = norm.to_vec();
-    let mut next_ao = ao.to_vec();
-    let mut next_orm = orm.to_vec();
-    let mut next_alb = albedo.as_deref().map(|a| a.to_vec());
-    let mut next_mask = mask.to_vec();
+    let total = w * h;
+    if total == 0 || passes == 0 {
+        return;
+    }
+    let mut queued = vec![false; total];
+    let mut frontier: Vec<usize> = Vec::with_capacity(total / 8);
 
-    for _ in 0..passes {
-        let mut changed = false;
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if mask[idx] {
-                    continue;
-                }
-                let mut nr = 0u32;
-                let mut ng = 0u32;
-                let mut nb = 0u32;
-                let mut ar = 0u32;
-                let mut or_r = 0u32;
-                let mut or_g = 0u32;
-                let mut or_b = 0u32;
-                let mut cr = 0u32;
-                let mut cg = 0u32;
-                let mut cb = 0u32;
-                let mut cnt = 0u32;
-                for dy in -1isize..=1 {
-                    let ny = y as isize + dy;
-                    if ny < 0 || ny >= h as isize { continue; }
-                    for dx in -1isize..=1 {
-                        if dx == 0 && dy == 0 { continue; }
-                        let nx = x as isize + dx;
-                        if nx < 0 || nx >= w as isize { continue; }
-                        let nidx = ny as usize * w + nx as usize;
-                        if mask[nidx] {
-                            nr += norm[nidx * 3] as u32;
-                            ng += norm[nidx * 3 + 1] as u32;
-                            nb += norm[nidx * 3 + 2] as u32;
-                            ar += ao[nidx * 3] as u32;
-                            or_r += orm[nidx * 3] as u32;
-                            or_g += orm[nidx * 3 + 1] as u32;
-                            or_b += orm[nidx * 3 + 2] as u32;
-                            if let Some(ref alb) = albedo {
-                                cr += alb[nidx * 3] as u32;
-                                cg += alb[nidx * 3 + 1] as u32;
-                                cb += alb[nidx * 3 + 2] as u32;
-                            }
-                            cnt += 1;
-                        }
+    // Collect initial 1-ring boundary of unmasked texels touching at least one baked texel
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let idx = y * w + x;
+            if mask[idx] {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut touches = false;
+            'nbr: for ny in y0..=y1 {
+                let row = ny * w;
+                for nx in x0..=x1 {
+                    if mask[row + nx] {
+                        touches = true;
+                        break 'nbr;
                     }
-                }
-                if cnt > 0 {
-                    next_norm[idx * 3] = (nr / cnt) as u8;
-                    next_norm[idx * 3 + 1] = (ng / cnt) as u8;
-                    next_norm[idx * 3 + 2] = (nb / cnt) as u8;
-                    let av = (ar / cnt) as u8;
-                    next_ao[idx * 3] = av;
-                    next_ao[idx * 3 + 1] = av;
-                    next_ao[idx * 3 + 2] = av;
-                    next_orm[idx * 3] = (or_r / cnt) as u8;
-                    next_orm[idx * 3 + 1] = (or_g / cnt) as u8;
-                    next_orm[idx * 3 + 2] = (or_b / cnt) as u8;
-                    if let Some(ref mut nalb) = next_alb {
-                        nalb[idx * 3] = (cr / cnt) as u8;
-                        nalb[idx * 3 + 1] = (cg / cnt) as u8;
-                        nalb[idx * 3 + 2] = (cb / cnt) as u8;
-                    }
-                    next_mask[idx] = true;
-                    changed = true;
                 }
             }
+            if touches {
+                queued[idx] = true;
+                frontier.push(idx);
+            }
         }
-        norm.copy_from_slice(&next_norm);
-        ao.copy_from_slice(&next_ao);
-        orm.copy_from_slice(&next_orm);
-        if let (Some(ref mut alb), Some(ref nalb)) = (&mut albedo, &next_alb) {
-            alb.copy_from_slice(nalb);
-        }
-        mask.copy_from_slice(&next_mask);
-        if !changed {
+    }
+
+    struct WritePix {
+        idx: usize,
+        n: [u8; 3],
+        a: u8,
+        o: [u8; 3],
+        c: [u8; 3],
+    }
+
+    let mut writes: Vec<WritePix> = Vec::with_capacity(frontier.len());
+    let mut next_frontier: Vec<usize> = Vec::with_capacity(frontier.len());
+
+    for _ in 0..passes {
+        if frontier.is_empty() {
             break;
         }
+        writes.clear();
+        next_frontier.clear();
+
+        for &idx in &frontier {
+            let y = idx / w;
+            let x = idx - y * w;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+
+            let (mut nr, mut ng, mut nb, mut ar) = (0u32, 0u32, 0u32, 0u32);
+            let (mut or_r, mut or_g, mut or_b) = (0u32, 0u32, 0u32);
+            let (mut cr, mut cg, mut cb) = (0u32, 0u32, 0u32);
+            let mut cnt = 0u32;
+
+            for ny in y0..=y1 {
+                let row = ny * w;
+                for nx in x0..=x1 {
+                    let nidx = row + nx;
+                    if mask[nidx] {
+                        let o3 = nidx * 3;
+                        nr += norm[o3] as u32;
+                        ng += norm[o3 + 1] as u32;
+                        nb += norm[o3 + 2] as u32;
+                        ar += ao[o3] as u32;
+                        or_r += orm[o3] as u32;
+                        or_g += orm[o3 + 1] as u32;
+                        or_b += orm[o3 + 2] as u32;
+                        if let Some(ref alb) = albedo {
+                            cr += alb[o3] as u32;
+                            cg += alb[o3 + 1] as u32;
+                            cb += alb[o3 + 2] as u32;
+                        }
+                        cnt += 1;
+                    } else if !queued[nidx] {
+                        queued[nidx] = true;
+                        next_frontier.push(nidx);
+                    }
+                }
+            }
+            if cnt > 0 {
+                writes.push(WritePix {
+                    idx,
+                    n: [(nr / cnt) as u8, (ng / cnt) as u8, (nb / cnt) as u8],
+                    a: (ar / cnt) as u8,
+                    o: [(or_r / cnt) as u8, (or_g / cnt) as u8, (or_b / cnt) as u8],
+                    c: if albedo.is_some() {
+                        [(cr / cnt) as u8, (cg / cnt) as u8, (cb / cnt) as u8]
+                    } else {
+                        [0, 0, 0]
+                    },
+                });
+            }
+        }
+
+        for wp in &writes {
+            let o3 = wp.idx * 3;
+            norm[o3] = wp.n[0];
+            norm[o3 + 1] = wp.n[1];
+            norm[o3 + 2] = wp.n[2];
+            ao[o3] = wp.a;
+            ao[o3 + 1] = wp.a;
+            ao[o3 + 2] = wp.a;
+            orm[o3] = wp.o[0];
+            orm[o3 + 1] = wp.o[1];
+            orm[o3 + 2] = wp.o[2];
+            if let Some(ref mut alb) = albedo {
+                alb[o3] = wp.c[0];
+                alb[o3 + 1] = wp.c[1];
+                alb[o3 + 2] = wp.c[2];
+            }
+            mask[wp.idx] = true;
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 }

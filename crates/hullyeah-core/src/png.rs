@@ -236,16 +236,31 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+const fn make_crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[n] = c;
+        n += 1;
+    }
+    t
+}
+
+const CRC_TABLE: [u32; 256] = make_crc_table();
+
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in kind.iter().chain(data.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+        crc = CRC_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
@@ -253,9 +268,13 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
     }
     (b << 16) | a
 }
@@ -303,13 +322,8 @@ impl BitWriter {
     }
     #[inline]
     fn write_huff(&mut self, code: u32, bits: u32) {
-        // Huffman codes are transmitted MSB-first in DEFLATE
-        let mut rev = 0u32;
-        for i in 0..bits {
-            if (code >> (bits - 1 - i)) & 1 != 0 {
-                rev |= 1 << i;
-            }
-        }
+        // Huffman codes are transmitted MSB-first in DEFLATE (1-cycle hardware RBIT!)
+        let rev = code.reverse_bits() >> (32 - bits);
         self.write_bits(rev, bits);
     }
     fn write_fixed_litlen(&mut self, sym: u16) {

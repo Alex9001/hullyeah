@@ -2544,96 +2544,220 @@ pub fn export_studio_png(asset: &AssetState, width: usize, height: usize) -> Vec
     let iso_fwd = Vec3::new(0.62, 0.54, -0.57).norm();
     let up_z = Vec3::new(0.0, 0.0, 1.0);
 
-    // Panel 1 (Top-Left): Conditioned Mesh Iso (Warm Studio Clay + SSAO + Cavity)
-    render_panel_gbuffer(
-        &mut rgb, width, 0, 0, hw, hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
-        iso_fwd, up_z, StudioLens::StudioClay,
-    );
-
-    // Panel 2 (Top-Right): Color-Coded Convex Collision Hulls (or Class-A Zebra Stripes if no hulls)
-    if let Some(ref hr) = asset.hull_report {
-        const PALETTE: [[f32; 3]; 8] = [
-            [0.14, 0.56, 0.34],
-            [0.16, 0.42, 0.80],
-            [0.80, 0.38, 0.12],
-            [0.52, 0.26, 0.76],
-            [0.78, 0.20, 0.28],
-            [0.14, 0.62, 0.68],
-            [0.64, 0.60, 0.14],
-            [0.42, 0.52, 0.62],
-        ];
-        let mut hv: Vec<Vec3> = Vec::new();
-        let mut ht: Vec<[usize; 3]> = Vec::new();
-        let mut ha: Vec<[f32; 3]> = Vec::new();
-        for (hi, h) in hr.hulls.iter().enumerate() {
-            let base = hv.len();
-            hv.extend_from_slice(&h.verts);
-            let col = PALETTE[hi % PALETTE.len()];
-            for &t in &h.tris {
-                ht.push([base + t[0], base + t[1], base + t[2]]);
-                ha.push(col);
+    let make_bg = |y0: usize, pw: usize, ph: usize| -> Vec<u8> {
+        let mut p = vec![0u8; pw * ph * 3];
+        for py in 0..ph {
+            let t = (y0 + py) as f32 / height.max(1) as f32;
+            let bg = [(18.0 + 10.0 * (1.0 - t)) as u8, (21.0 + 11.0 * (1.0 - t)) as u8, (27.0 + 12.0 * (1.0 - t)) as u8];
+            for px in 0..pw {
+                let o = (py * pw + px) * 3;
+                p[o] = bg[0]; p[o + 1] = bg[1]; p[o + 2] = bg[2];
             }
         }
-        let h_norms = compute_crease_corner_normals(&hv, &ht, 0.99);
-        render_panel_gbuffer(
-            &mut rgb, width, hw, 0, width - hw, hh, bb,
-            &hv, &ht, &h_norms, None, Some(&ha), warm_clay,
-            iso_fwd, up_z, StudioLens::StudioClay,
-        );
-    } else {
-        render_panel_gbuffer(
-            &mut rgb, width, hw, 0, width - hw, hh, bb,
-            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-            Some(&vert_h_norm), None, warm_clay,
-            iso_fwd, up_z, StudioLens::Zebra,
-        );
-    }
+        p
+    };
+    let blit_panel = |dst: &mut [u8], src: &[u8], x0: usize, y0: usize, pw: usize, ph: usize| {
+        for py in 0..ph {
+            let so = py * pw * 3;
+            let doff = ((y0 + py) * width + x0) * 3;
+            dst[doff..doff + pw * 3].copy_from_slice(&src[so..so + pw * 3]);
+        }
+    };
 
-    // Panel 3 (Bottom-Left): Front Elevation Profile (Warm Studio Clay + SSAO)
-    render_panel_gbuffer(
-        &mut rgb, width, 0, hh, hw, height - hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
-        Vec3::new(0.0, 1.0, 0.0), up_z, StudioLens::StudioClay,
-    );
-
-    // Panel 4 (Bottom-Right): UV Atlas `[0, 1]^2` Visualization (or Side Elevation if no UVs)
-    if asset.mesh.has_uvs() {
-        let mut zbuf = vec![f64::INFINITY; width * height];
-        let pad = 18usize;
-        let uw = (width - hw).saturating_sub(pad * 2).max(16);
-        let uh = (height - hh).saturating_sub(pad * 2).max(16);
-        let sq = uw.min(uh);
-        let ux0 = hw + (width - hw - sq) / 2;
-        let uy0 = hh + (height - hh - sq) / 2;
-        for py in uy0..(uy0 + sq) {
-            for px in ux0..(ux0 + sq) {
-                let o = (py * width + px) * 3;
-                let border = px == ux0 || px == ux0 + sq - 1 || py == uy0 || py == uy0 + sq - 1;
-                if border {
-                    rgb[o] = 66; rgb[o + 1] = 84; rgb[o + 2] = 108;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (p1, p2, p3, p4_opt) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let mut buf = make_bg(0, hw, hh);
+                render_panel_gbuffer(
+                    &mut buf, hw, 0, 0, hw, hh, bb,
+                    &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                    Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+                    iso_fwd, up_z, StudioLens::StudioClay,
+                );
+                buf
+            });
+            let h2 = s.spawn(|| {
+                let pw = width - hw;
+                let mut buf = make_bg(0, pw, hh);
+                if let Some(ref hr) = asset.hull_report {
+                    const PALETTE: [[f32; 3]; 8] = [
+                        [0.14, 0.56, 0.34], [0.16, 0.42, 0.80], [0.80, 0.38, 0.12], [0.52, 0.26, 0.76],
+                        [0.78, 0.20, 0.28], [0.14, 0.62, 0.68], [0.64, 0.60, 0.14], [0.42, 0.52, 0.62],
+                    ];
+                    let mut hv: Vec<Vec3> = Vec::new();
+                    let mut ht: Vec<[usize; 3]> = Vec::new();
+                    let mut ha: Vec<[f32; 3]> = Vec::new();
+                    for (hi, h) in hr.hulls.iter().enumerate() {
+                        let base = hv.len();
+                        hv.extend_from_slice(&h.verts);
+                        let col = PALETTE[hi % PALETTE.len()];
+                        for &t in &h.tris {
+                            ht.push([base + t[0], base + t[1], base + t[2]]);
+                            ha.push(col);
+                        }
+                    }
+                    let h_norms = compute_crease_corner_normals(&hv, &ht, 0.99);
+                    render_panel_gbuffer(
+                        &mut buf, pw, 0, 0, pw, hh, bb,
+                        &hv, &ht, &h_norms, None, Some(&ha), warm_clay,
+                        iso_fwd, up_z, StudioLens::StudioClay,
+                    );
                 } else {
-                    rgb[o] = 12; rgb[o + 1] = 16; rgb[o + 2] = 24;
+                    render_panel_gbuffer(
+                        &mut buf, pw, 0, 0, pw, hh, bb,
+                        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                        Some(&vert_h_norm), None, warm_clay,
+                        iso_fwd, up_z, StudioLens::Zebra,
+                    );
+                }
+                buf
+            });
+            let h3 = s.spawn(|| {
+                let ph = height - hh;
+                let mut buf = make_bg(hh, hw, ph);
+                render_panel_gbuffer(
+                    &mut buf, hw, 0, 0, hw, ph, bb,
+                    &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                    Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+                    Vec3::new(0.0, 1.0, 0.0), up_z, StudioLens::StudioClay,
+                );
+                buf
+            });
+            let h4 = if !asset.mesh.has_uvs() {
+                Some(s.spawn(|| {
+                    let pw = width - hw;
+                    let ph = height - hh;
+                    let mut buf = make_bg(hh, pw, ph);
+                    render_panel_gbuffer(
+                        &mut buf, pw, 0, 0, pw, ph, bb,
+                        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                        Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+                        Vec3::new(-1.0, 0.0, 0.0), up_z, StudioLens::StudioClay,
+                    );
+                    buf
+                }))
+            } else {
+                None
+            };
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.map(|h| h.join().unwrap()))
+        });
+        blit_panel(&mut rgb, &p1, 0, 0, hw, hh);
+        blit_panel(&mut rgb, &p2, hw, 0, width - hw, hh);
+        blit_panel(&mut rgb, &p3, 0, hh, hw, height - hh);
+        if let Some(p4) = p4_opt {
+            blit_panel(&mut rgb, &p4, hw, hh, width - hw, height - hh);
+        } else {
+            let mut zbuf = vec![f64::INFINITY; width * height];
+            let pad = 18usize;
+            let uw = (width - hw).saturating_sub(pad * 2).max(16);
+            let uh = (height - hh).saturating_sub(pad * 2).max(16);
+            let sq = uw.min(uh);
+            let ux0 = hw + (width - hw - sq) / 2;
+            let uy0 = hh + (height - hh - sq) / 2;
+            for py in uy0..(uy0 + sq) {
+                for px in ux0..(ux0 + sq) {
+                    let o = (py * width + px) * 3;
+                    let border = px == ux0 || px == ux0 + sq - 1 || py == uy0 || py == uy0 + sq - 1;
+                    if border {
+                        rgb[o] = 66; rgb[o + 1] = 84; rgb[o + 2] = 108;
+                    } else {
+                        rgb[o] = 12; rgb[o + 1] = 16; rgb[o + 2] = 24;
+                    }
                 }
             }
+            for (ti, uv3) in asset.mesh.uvs.iter().enumerate() {
+                let p = |u: Vec2| -> (f64, f64, f64) {
+                    (ux0 as f64 + u.x * sq as f64, uy0 as f64 + (1.0 - u.y) * sq as f64, 0.0)
+                };
+                let shade = 140 + ((ti * 37) % 85) as u8;
+                let col = [64, shade, 215];
+                raster_tri(&mut rgb, &mut zbuf, width, ux0, uy0, ux0 + sq, uy0 + sq, p(uv3[0]), p(uv3[1]), p(uv3[2]), col);
+            }
         }
-        for (ti, uv3) in asset.mesh.uvs.iter().enumerate() {
-            let p = |u: Vec2| -> (f64, f64, f64) {
-                (ux0 as f64 + u.x * sq as f64, uy0 as f64 + (1.0 - u.y) * sq as f64, 0.0)
-            };
-            let shade = 140 + ((ti * 37) % 85) as u8;
-            let col = [64, shade, 215];
-            raster_tri(&mut rgb, &mut zbuf, width, ux0, uy0, ux0 + sq, uy0 + sq, p(uv3[0]), p(uv3[1]), p(uv3[2]), col);
-        }
-    } else {
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (make_bg, blit_panel);
         render_panel_gbuffer(
-            &mut rgb, width, hw, hh, width - hw, height - hh, bb,
+            &mut rgb, width, 0, 0, hw, hh, bb,
             &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
             Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
-            Vec3::new(-1.0, 0.0, 0.0), up_z, StudioLens::StudioClay,
+            iso_fwd, up_z, StudioLens::StudioClay,
         );
+        if let Some(ref hr) = asset.hull_report {
+            const PALETTE: [[f32; 3]; 8] = [
+                [0.14, 0.56, 0.34], [0.16, 0.42, 0.80], [0.80, 0.38, 0.12], [0.52, 0.26, 0.76],
+                [0.78, 0.20, 0.28], [0.14, 0.62, 0.68], [0.64, 0.60, 0.14], [0.42, 0.52, 0.62],
+            ];
+            let mut hv: Vec<Vec3> = Vec::new();
+            let mut ht: Vec<[usize; 3]> = Vec::new();
+            let mut ha: Vec<[f32; 3]> = Vec::new();
+            for (hi, h) in hr.hulls.iter().enumerate() {
+                let base = hv.len();
+                hv.extend_from_slice(&h.verts);
+                let col = PALETTE[hi % PALETTE.len()];
+                for &t in &h.tris {
+                    ht.push([base + t[0], base + t[1], base + t[2]]);
+                    ha.push(col);
+                }
+            }
+            let h_norms = compute_crease_corner_normals(&hv, &ht, 0.99);
+            render_panel_gbuffer(
+                &mut rgb, width, hw, 0, width - hw, hh, bb,
+                &hv, &ht, &h_norms, None, Some(&ha), warm_clay,
+                iso_fwd, up_z, StudioLens::StudioClay,
+            );
+        } else {
+            render_panel_gbuffer(
+                &mut rgb, width, hw, 0, width - hw, hh, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), None, warm_clay,
+                iso_fwd, up_z, StudioLens::Zebra,
+            );
+        }
+        render_panel_gbuffer(
+            &mut rgb, width, 0, hh, hw, height - hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+            Vec3::new(0.0, 1.0, 0.0), up_z, StudioLens::StudioClay,
+        );
+        if asset.mesh.has_uvs() {
+            let mut zbuf = vec![f64::INFINITY; width * height];
+            let pad = 18usize;
+            let uw = (width - hw).saturating_sub(pad * 2).max(16);
+            let uh = (height - hh).saturating_sub(pad * 2).max(16);
+            let sq = uw.min(uh);
+            let ux0 = hw + (width - hw - sq) / 2;
+            let uy0 = hh + (height - hh - sq) / 2;
+            for py in uy0..(uy0 + sq) {
+                for px in ux0..(ux0 + sq) {
+                    let o = (py * width + px) * 3;
+                    let border = px == ux0 || px == ux0 + sq - 1 || py == uy0 || py == uy0 + sq - 1;
+                    if border {
+                        rgb[o] = 66; rgb[o + 1] = 84; rgb[o + 2] = 108;
+                    } else {
+                        rgb[o] = 12; rgb[o + 1] = 16; rgb[o + 2] = 24;
+                    }
+                }
+            }
+            for (ti, uv3) in asset.mesh.uvs.iter().enumerate() {
+                let p = |u: Vec2| -> (f64, f64, f64) {
+                    (ux0 as f64 + u.x * sq as f64, uy0 as f64 + (1.0 - u.y) * sq as f64, 0.0)
+                };
+                let shade = 140 + ((ti * 37) % 85) as u8;
+                let col = [64, shade, 215];
+                raster_tri(&mut rgb, &mut zbuf, width, ux0, uy0, ux0 + sq, uy0 + sq, p(uv3[0]), p(uv3[1]), p(uv3[2]), col);
+            }
+        } else {
+            render_panel_gbuffer(
+                &mut rgb, width, hw, hh, width - hw, height - hh, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), tri_albedos.as_deref(), warm_clay,
+                Vec3::new(-1.0, 0.0, 0.0), up_z, StudioLens::StudioClay,
+            );
+        }
     }
 
     // Crisp panel dividers
@@ -2682,30 +2806,109 @@ pub fn export_zebra_png(asset: &AssetState, width: usize, height: usize) -> Vec<
     let iso_rear = Vec3::new(-0.62, -0.54, -0.57).norm();
     let up_z = Vec3::new(0.0, 0.0, 1.0);
 
-    render_panel_gbuffer(
-        &mut rgb, width, 0, 0, hw, hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), None, warm_clay,
-        iso_front, up_z, StudioLens::Zebra,
-    );
-    render_panel_gbuffer(
-        &mut rgb, width, hw, 0, width - hw, hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), None, warm_clay,
-        iso_rear, up_z, StudioLens::Zebra,
-    );
-    render_panel_gbuffer(
-        &mut rgb, width, 0, hh, hw, height - hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), None, warm_clay,
-        iso_front, up_z, StudioLens::ContactAo,
-    );
-    render_panel_gbuffer(
-        &mut rgb, width, hw, hh, width - hw, height - hh, bb,
-        &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
-        Some(&vert_h_norm), None, warm_clay,
-        iso_front, up_z, StudioLens::CurvatureH,
-    );
+    let blit_panel = |dst: &mut [u8], src: &[u8], x0: usize, y0: usize, pw: usize, ph: usize| {
+        for py in 0..ph {
+            let so = py * pw * 3;
+            let doff = ((y0 + py) * width + x0) * 3;
+            dst[doff..doff + pw * 3].copy_from_slice(&src[so..so + pw * 3]);
+        }
+    };
+    let make_bg = |y0: usize, pw: usize, ph: usize| -> Vec<u8> {
+        let mut p = vec![0u8; pw * ph * 3];
+        for py in 0..ph {
+            let t = (y0 + py) as f32 / height.max(1) as f32;
+            let bg = [(18.0 + 10.0 * (1.0 - t)) as u8, (21.0 + 11.0 * (1.0 - t)) as u8, (27.0 + 12.0 * (1.0 - t)) as u8];
+            for px in 0..pw {
+                let o = (py * pw + px) * 3;
+                p[o] = bg[0]; p[o + 1] = bg[1]; p[o + 2] = bg[2];
+            }
+        }
+        p
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (p1, p2, p3, p4) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut buf = make_bg(0, hw, hh);
+            render_panel_gbuffer(
+                &mut buf, hw, 0, 0, hw, hh, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), None, warm_clay,
+                iso_front, up_z, StudioLens::Zebra,
+            );
+            buf
+        });
+        let h2 = s.spawn(|| {
+            let pw = width - hw;
+            let mut buf = make_bg(0, pw, hh);
+            render_panel_gbuffer(
+                &mut buf, pw, 0, 0, pw, hh, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), None, warm_clay,
+                iso_rear, up_z, StudioLens::Zebra,
+            );
+            buf
+        });
+        let h3 = s.spawn(|| {
+            let ph = height - hh;
+            let mut buf = make_bg(hh, hw, ph);
+            render_panel_gbuffer(
+                &mut buf, hw, 0, 0, hw, ph, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), None, warm_clay,
+                iso_front, up_z, StudioLens::ContactAo,
+            );
+            buf
+        });
+        let h4 = s.spawn(|| {
+            let pw = width - hw;
+            let ph = height - hh;
+            let mut buf = make_bg(hh, pw, ph);
+            render_panel_gbuffer(
+                &mut buf, pw, 0, 0, pw, ph, bb,
+                &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+                Some(&vert_h_norm), None, warm_clay,
+                iso_front, up_z, StudioLens::CurvatureH,
+            );
+            buf
+        });
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        blit_panel(&mut rgb, &p1, 0, 0, hw, hh);
+        blit_panel(&mut rgb, &p2, hw, 0, width - hw, hh);
+        blit_panel(&mut rgb, &p3, 0, hh, hw, height - hh);
+        blit_panel(&mut rgb, &p4, hw, hh, width - hw, height - hh);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (blit_panel, make_bg);
+        render_panel_gbuffer(
+            &mut rgb, width, 0, 0, hw, hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), None, warm_clay,
+            iso_front, up_z, StudioLens::Zebra,
+        );
+        render_panel_gbuffer(
+            &mut rgb, width, hw, 0, width - hw, hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), None, warm_clay,
+            iso_rear, up_z, StudioLens::Zebra,
+        );
+        render_panel_gbuffer(
+            &mut rgb, width, 0, hh, hw, height - hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), None, warm_clay,
+            iso_front, up_z, StudioLens::ContactAo,
+        );
+        render_panel_gbuffer(
+            &mut rgb, width, hw, hh, width - hw, height - hh, bb,
+            &asset.mesh.verts, &asset.mesh.tris, &mesh_norms,
+            Some(&vert_h_norm), None, warm_clay,
+            iso_front, up_z, StudioLens::CurvatureH,
+        );
+    }
 
     for x in 0..width {
         let o = (hh * width + x) * 3;

@@ -1,3 +1,4 @@
+pub mod parallel;
 pub mod math;
 pub mod mesh;
 pub mod bvh;

@@ -1,7 +1,9 @@
 //! Pure-Rust binned-SAH binary AABB BVH over triangle meshes for closest-point projection & raycasting.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::Mesh;
+use crate::parallel::par_ranges;
 
 struct SmallStack {
     buf: [usize; 128],
@@ -52,12 +54,102 @@ struct BvhTri {
     tri_idx: usize,
 }
 
+const LEAF_BIT: u32 = 0x8000_0000;
+
+/// Cache-aligned 32-byte BVH node (2 nodes per 64-byte L1 cache line vs 80 bytes previously!).
+/// Bounds are conservatively widened by `1e-5` on `f64 -> f32` conversion so pruning is 100% exact.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
 struct BvhNode {
-    aabb: Aabb,
-    left: usize,
-    right: usize,
-    start: usize,
-    count: usize,
+    min: [f32; 3],
+    a: u32, // leaf: start; internal: left child index
+    max: [f32; 3],
+    b: u32, // leaf: count | LEAF_BIT; internal: right child index
+}
+
+#[inline]
+fn widen_min(v: f64) -> f32 {
+    let f = v as f32;
+    f - f.abs() * 1e-5 - 1e-6
+}
+
+#[inline]
+fn widen_max(v: f64) -> f32 {
+    let f = v as f32;
+    f + f.abs() * 1e-5 + 1e-6
+}
+
+impl BvhNode {
+    #[inline]
+    fn leaf(bb: &Aabb, start: usize, count: usize) -> Self {
+        Self {
+            min: [widen_min(bb.min.x), widen_min(bb.min.y), widen_min(bb.min.z)],
+            a: start as u32,
+            max: [widen_max(bb.max.x), widen_max(bb.max.y), widen_max(bb.max.z)],
+            b: (count as u32) | LEAF_BIT,
+        }
+    }
+    #[inline]
+    fn internal(bb: &Aabb, left: usize, right: usize) -> Self {
+        Self {
+            min: [widen_min(bb.min.x), widen_min(bb.min.y), widen_min(bb.min.z)],
+            a: left as u32,
+            max: [widen_max(bb.max.x), widen_max(bb.max.y), widen_max(bb.max.z)],
+            b: right as u32,
+        }
+    }
+    #[inline]
+    fn is_leaf(&self) -> bool {
+        (self.b & LEAF_BIT) != 0
+    }
+    #[inline]
+    fn start(&self) -> usize {
+        self.a as usize
+    }
+    #[inline]
+    fn count(&self) -> usize {
+        (self.b & !LEAF_BIT) as usize
+    }
+    #[inline]
+    fn left(&self) -> usize {
+        self.a as usize
+    }
+    #[inline]
+    fn right(&self) -> usize {
+        self.b as usize
+    }
+    #[inline]
+    fn overlaps(&self, bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+        self.min[0] <= bmax[0]
+            && self.max[0] >= bmin[0]
+            && self.min[1] <= bmax[1]
+            && self.max[1] >= bmin[1]
+            && self.min[2] <= bmax[2]
+            && self.max[2] >= bmin[2]
+    }
+    #[inline]
+    fn dist_sq(&self, p: [f32; 3]) -> f32 {
+        let dx = (self.min[0] - p[0]).max(0.0).max(p[0] - self.max[0]);
+        let dy = (self.min[1] - p[1]).max(0.0).max(p[1] - self.max[1]);
+        let dz = (self.min[2] - p[2]).max(0.0).max(p[2] - self.max[2]);
+        dx * dx + dy * dy + dz * dz
+    }
+    #[inline]
+    fn ray_t(&self, orig: [f32; 3], inv: [f32; 3], mut tmin: f32, mut tmax: f32) -> Option<f32> {
+        let tx1 = (self.min[0] - orig[0]) * inv[0];
+        let tx2 = (self.max[0] - orig[0]) * inv[0];
+        tmin = tmin.max(tx1.min(tx2));
+        tmax = tmax.min(tx1.max(tx2));
+        let ty1 = (self.min[1] - orig[1]) * inv[1];
+        let ty2 = (self.max[1] - orig[1]) * inv[1];
+        tmin = tmin.max(ty1.min(ty2));
+        tmax = tmax.min(ty1.max(ty2));
+        let tz1 = (self.min[2] - orig[2]) * inv[2];
+        let tz2 = (self.max[2] - orig[2]) * inv[2];
+        tmin = tmin.max(tz1.min(tz2));
+        tmax = tmax.min(tz1.max(tz2));
+        if tmax >= tmin { Some(tmin) } else { None }
+    }
 }
 
 /// Split self-intersection counts separating within-shell defects from cross-component overlaps.
@@ -114,7 +206,7 @@ impl TriBvh {
         let mut nodes = Vec::with_capacity(tris.len().max(1) * 2);
         if !tris.is_empty() {
             let n = tris.len();
-            build_node(&mut tris, &mut nodes, 0, n);
+            build_node_par(&mut tris, &mut nodes, 0, n, 0);
         }
         Self { tris, nodes }
     }
@@ -165,16 +257,20 @@ impl TriBvh {
             bb.expand(a1);
             bb.expand(a2);
             let ca = tri_comp[ti];
+            let bmin = [widen_min(bb.min.x), widen_min(bb.min.y), widen_min(bb.min.z)];
+            let bmax = [widen_max(bb.max.x), widen_max(bb.max.y), widen_max(bb.max.z)];
 
             stack_buf.clear();
             stack_buf.push(0);
             while let Some(ni) = stack_buf.pop() {
                 let node = &self.nodes[ni];
-                if !aabb_overlaps(&node.aabb, &bb) {
+                if !node.overlaps(bmin, bmax) {
                     continue;
                 }
-                if node.count > 0 {
-                    for bt in &self.tris[node.start..node.start + node.count] {
+                if node.is_leaf() {
+                    let s = node.start();
+                    let c = node.count();
+                    for bt in &self.tris[s..s + c] {
                         let tj = bt.tri_idx;
                         if tj <= ti || !aabb_overlaps(&bt.aabb, &bb) {
                             continue;
@@ -210,8 +306,8 @@ impl TriBvh {
                         }
                     }
                 } else {
-                    stack_buf.push(node.left);
-                    stack_buf.push(node.right);
+                    stack_buf.push(node.left());
+                    stack_buf.push(node.right());
                 }
             }
         }
@@ -236,35 +332,40 @@ impl TriBvh {
         }
         let mut best_d2 = max_dist_sq;
         let mut best_comp: Option<usize> = None;
+        let pf = [p.x as f32, p.y as f32, p.z as f32];
 
         let mut stack = SmallStack::new(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
-            if aabb_dist_sq(&node.aabb, p) > best_d2 {
+            if (node.dist_sq(pf) as f64) > best_d2 {
                 continue;
             }
-            if node.count > 0 {
-                for t in &self.tris[node.start..node.start + node.count] {
-                    let c = tri_comp[t.tri_idx];
-                    if c == my_comp {
+            if node.is_leaf() {
+                let s = node.start();
+                let c = node.count();
+                for t in &self.tris[s..s + c] {
+                    let comp = tri_comp[t.tri_idx];
+                    if comp == my_comp {
                         continue;
                     }
                     let (q, _, _, _) = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
                     let d2 = (q - p).len_sq();
                     if d2 <= best_d2 {
                         best_d2 = d2;
-                        best_comp = Some(c);
+                        best_comp = Some(comp);
                     }
                 }
             } else {
-                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
-                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                let l = node.left();
+                let r = node.right();
+                let d_l = self.nodes[l].dist_sq(pf) as f64;
+                let d_r = self.nodes[r].dist_sq(pf) as f64;
                 if d_l < d_r {
-                    if d_r <= best_d2 { stack.push(node.right); }
-                    if d_l <= best_d2 { stack.push(node.left); }
+                    if d_r <= best_d2 { stack.push(r); }
+                    if d_l <= best_d2 { stack.push(l); }
                 } else {
-                    if d_l <= best_d2 { stack.push(node.left); }
-                    if d_r <= best_d2 { stack.push(node.right); }
+                    if d_l <= best_d2 { stack.push(l); }
+                    if d_r <= best_d2 { stack.push(r); }
                 }
             }
         }
@@ -277,14 +378,17 @@ impl TriBvh {
             return None;
         }
         let mut best_d2 = f64::INFINITY;
+        let pf = [p.x as f32, p.y as f32, p.z as f32];
         let mut stack = SmallStack::new(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
-            if aabb_dist_sq(&node.aabb, p) >= best_d2 {
+            if (node.dist_sq(pf) as f64) >= best_d2 {
                 continue;
             }
-            if node.count > 0 {
-                for t in &self.tris[node.start..node.start + node.count] {
+            if node.is_leaf() {
+                let s = node.start();
+                let c = node.count();
+                for t in &self.tris[s..s + c] {
                     if !tri_mask[t.tri_idx] {
                         continue;
                     }
@@ -295,14 +399,16 @@ impl TriBvh {
                     }
                 }
             } else {
-                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
-                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                let l = node.left();
+                let r = node.right();
+                let d_l = self.nodes[l].dist_sq(pf) as f64;
+                let d_r = self.nodes[r].dist_sq(pf) as f64;
                 if d_l < d_r {
-                    if d_r < best_d2 { stack.push(node.right); }
-                    if d_l < best_d2 { stack.push(node.left); }
+                    if d_r < best_d2 { stack.push(r); }
+                    if d_l < best_d2 { stack.push(l); }
                 } else {
-                    if d_l < best_d2 { stack.push(node.left); }
-                    if d_r < best_d2 { stack.push(node.right); }
+                    if d_l < best_d2 { stack.push(l); }
+                    if d_r < best_d2 { stack.push(r); }
                 }
             }
         }
@@ -318,65 +424,89 @@ impl TriBvh {
         if self.nodes.is_empty() || mesh.tris.len() < 2 {
             return 0;
         }
-        let mut count = 0usize;
-        let mut stack_buf: Vec<usize> = Vec::with_capacity(128);
+        let n_tris = mesh.tris.len();
+        let need_mark = mark.is_some();
+        let stop = AtomicBool::new(false);
 
-        for (ti, &t1) in mesh.tris.iter().enumerate() {
-            let a0 = mesh.verts[t1[0]];
-            let a1 = mesh.verts[t1[1]];
-            let a2 = mesh.verts[t1[2]];
-            let mut bb = Aabb::empty();
-            bb.expand(a0);
-            bb.expand(a1);
-            bb.expand(a2);
+        let chunks = par_ranges(n_tris, 256, |start, end| {
+            let mut local_count = 0usize;
+            let mut local_marked: Vec<usize> = Vec::new();
+            let mut stack_buf: Vec<usize> = Vec::with_capacity(128);
 
-            stack_buf.clear();
-            stack_buf.push(0);
-            while let Some(ni) = stack_buf.pop() {
-                let node = &self.nodes[ni];
-                if !aabb_overlaps(&node.aabb, &bb) {
-                    continue;
+            for ti in start..end {
+                if max_limit > 0 && stop.load(Ordering::Relaxed) {
+                    break;
                 }
-                if node.count > 0 {
-                    for bt in &self.tris[node.start..node.start + node.count] {
-                        let tj = bt.tri_idx;
-                        if tj <= ti {
-                            continue;
-                        }
-                        if !aabb_overlaps(&bt.aabb, &bb) {
-                            continue;
-                        }
-                        let t2 = mesh.tris[tj];
-                        if t1[0] == t2[0]
-                            || t1[0] == t2[1]
-                            || t1[0] == t2[2]
-                            || t1[1] == t2[0]
-                            || t1[1] == t2[1]
-                            || t1[1] == t2[2]
-                            || t1[2] == t2[0]
-                            || t1[2] == t2[1]
-                            || t1[2] == t2[2]
-                        {
-                            continue;
-                        }
-                        if tri_tri_intersect_strict(a0, a1, a2, bt.v0, bt.v1, bt.v2) {
-                            count += 1;
-                            if let Some(ref mut m) = mark {
-                                m[ti] = true;
-                                m[tj] = true;
-                            }
-                            if max_limit > 0 && count >= max_limit {
-                                return count;
-                            }
-                        }
+                let t1 = mesh.tris[ti];
+                let a0 = mesh.verts[t1[0]];
+                let a1 = mesh.verts[t1[1]];
+                let a2 = mesh.verts[t1[2]];
+                let mut bb = Aabb::empty();
+                bb.expand(a0);
+                bb.expand(a1);
+                bb.expand(a2);
+
+                let bmin = [widen_min(bb.min.x), widen_min(bb.min.y), widen_min(bb.min.z)];
+                let bmax = [widen_max(bb.max.x), widen_max(bb.max.y), widen_max(bb.max.z)];
+                stack_buf.clear();
+                stack_buf.push(0);
+                while let Some(ni) = stack_buf.pop() {
+                    let node = &self.nodes[ni];
+                    if !node.overlaps(bmin, bmax) {
+                        continue;
                     }
-                } else {
-                    stack_buf.push(node.left);
-                    stack_buf.push(node.right);
+                    if node.is_leaf() {
+                        let s = node.start();
+                        let c = node.count();
+                        for bt in &self.tris[s..s + c] {
+                            let tj = bt.tri_idx;
+                            if tj <= ti || !aabb_overlaps(&bt.aabb, &bb) {
+                                continue;
+                            }
+                            let t2 = mesh.tris[tj];
+                            if t1[0] == t2[0]
+                                || t1[0] == t2[1]
+                                || t1[0] == t2[2]
+                                || t1[1] == t2[0]
+                                || t1[1] == t2[1]
+                                || t1[1] == t2[2]
+                                || t1[2] == t2[0]
+                                || t1[2] == t2[1]
+                                || t1[2] == t2[2]
+                            {
+                                continue;
+                            }
+                            if tri_tri_intersect_strict(a0, a1, a2, bt.v0, bt.v1, bt.v2) {
+                                local_count += 1;
+                                if need_mark {
+                                    local_marked.push(ti);
+                                    local_marked.push(tj);
+                                }
+                                if max_limit > 0 && local_count >= max_limit {
+                                    stop.store(true, Ordering::Relaxed);
+                                    return (local_count, local_marked);
+                                }
+                            }
+                        }
+                    } else {
+                        stack_buf.push(node.left());
+                        stack_buf.push(node.right());
+                    }
+                }
+            }
+            (local_count, local_marked)
+        });
+
+        let mut total = 0usize;
+        for (c, marked) in chunks {
+            total += c;
+            if let Some(ref mut m) = mark {
+                for ti in marked {
+                    m[ti] = true;
                 }
             }
         }
-        count
+        if max_limit > 0 { total.min(max_limit) } else { total }
     }
 
     /// Exact closest point on the mesh: returns `(point, smooth_normal, tri_idx, dist_sq)`.
@@ -395,14 +525,17 @@ impl TriBvh {
         let mut best_ti = 0usize;
         let mut best_bary = [1.0, 0.0, 0.0];
 
+        let pf = [p.x as f32, p.y as f32, p.z as f32];
         let mut stack = SmallStack::new(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
-            if aabb_dist_sq(&node.aabb, p) >= best_d2 {
+            if (node.dist_sq(pf) as f64) >= best_d2 {
                 continue;
             }
-            if node.count > 0 {
-                for t in &self.tris[node.start..node.start + node.count] {
+            if node.is_leaf() {
+                let s = node.start();
+                let c = node.count();
+                for t in &self.tris[s..s + c] {
                     let (q, u, v, w) = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
                     let d2 = (q - p).len_sq();
                     if d2 < best_d2 {
@@ -415,14 +548,16 @@ impl TriBvh {
                     }
                 }
             } else {
-                let d_l = aabb_dist_sq(&self.nodes[node.left].aabb, p);
-                let d_r = aabb_dist_sq(&self.nodes[node.right].aabb, p);
+                let l = node.left();
+                let r = node.right();
+                let d_l = self.nodes[l].dist_sq(pf) as f64;
+                let d_r = self.nodes[r].dist_sq(pf) as f64;
                 if d_l < d_r {
-                    if d_r < best_d2 { stack.push(node.right); }
-                    if d_l < best_d2 { stack.push(node.left); }
+                    if d_r < best_d2 { stack.push(r); }
+                    if d_l < best_d2 { stack.push(l); }
                 } else {
-                    if d_l < best_d2 { stack.push(node.left); }
-                    if d_r < best_d2 { stack.push(node.right); }
+                    if d_l < best_d2 { stack.push(l); }
+                    if d_r < best_d2 { stack.push(r); }
                 }
             }
         }
@@ -445,26 +580,31 @@ impl TriBvh {
         if self.nodes.is_empty() {
             return None;
         }
-        let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { 1e12 },
-            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12 },
-            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
-        );
+        let orig_f = [orig.x as f32, orig.y as f32, orig.z as f32];
+        let inv_f = [
+            if dir.x.abs() > 1e-12 { (1.0 / dir.x) as f32 } else { 1e12f32 },
+            if dir.y.abs() > 1e-12 { (1.0 / dir.y) as f32 } else { 1e12f32 },
+            if dir.z.abs() > 1e-12 { (1.0 / dir.z) as f32 } else { 1e12f32 },
+        ];
+        let tmin_f = t_min as f32;
         let mut best_t = t_max;
         let mut best_hit: Option<(f64, Vec3, usize, [f64; 3])> = None;
 
-        if ray_aabb_t(&self.nodes[0].aabb, orig, inv_dir, t_min, best_t).is_none() {
+        if self.nodes[0].ray_t(orig_f, inv_f, tmin_f, best_t as f32).is_none() {
             return None;
         }
 
         let mut stack = SmallStack::new(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
-            if ray_aabb_t(&node.aabb, orig, inv_dir, t_min, best_t).is_none() {
+            let bt_f = best_t as f32;
+            if node.ray_t(orig_f, inv_f, tmin_f, bt_f).is_none() {
                 continue;
             }
-            if node.count > 0 {
-                for t in &self.tris[node.start..node.start + node.count] {
+            if node.is_leaf() {
+                let s = node.start();
+                let c = node.count();
+                for t in &self.tris[s..s + c] {
                     if let Some((ht, u, v)) = ray_tri(orig, dir, t.v0, t.v1, t.v2, t_min, best_t) {
                         best_t = ht;
                         let w = 1.0 - u - v;
@@ -474,20 +614,22 @@ impl TriBvh {
                     }
                 }
             } else {
-                let tl = ray_aabb_t(&self.nodes[node.left].aabb, orig, inv_dir, t_min, best_t);
-                let tr = ray_aabb_t(&self.nodes[node.right].aabb, orig, inv_dir, t_min, best_t);
+                let l = node.left();
+                let r = node.right();
+                let tl = self.nodes[l].ray_t(orig_f, inv_f, tmin_f, bt_f);
+                let tr = self.nodes[r].ray_t(orig_f, inv_f, tmin_f, bt_f);
                 match (tl, tr) {
                     (Some(dl), Some(dr)) => {
                         if dl <= dr {
-                            stack.push(node.right);
-                            stack.push(node.left);
+                            stack.push(r);
+                            stack.push(l);
                         } else {
-                            stack.push(node.left);
-                            stack.push(node.right);
+                            stack.push(l);
+                            stack.push(r);
                         }
                     }
-                    (Some(_), None) => stack.push(node.left),
-                    (None, Some(_)) => stack.push(node.right),
+                    (Some(_), None) => stack.push(l),
+                    (None, Some(_)) => stack.push(r),
                     (None, None) => {}
                 }
             }
@@ -500,38 +642,45 @@ impl TriBvh {
         if self.nodes.is_empty() {
             return false;
         }
-        let inv_dir = Vec3::new(
-            if dir.x.abs() > 1e-12 { 1.0 / dir.x } else { 1e12 },
-            if dir.y.abs() > 1e-12 { 1.0 / dir.y } else { 1e12 },
-            if dir.z.abs() > 1e-12 { 1.0 / dir.z } else { 1e12 },
-        );
-        if ray_aabb_t(&self.nodes[0].aabb, orig, inv_dir, t_min, t_max).is_none() {
+        let orig_f = [orig.x as f32, orig.y as f32, orig.z as f32];
+        let inv_f = [
+            if dir.x.abs() > 1e-12 { (1.0 / dir.x) as f32 } else { 1e12f32 },
+            if dir.y.abs() > 1e-12 { (1.0 / dir.y) as f32 } else { 1e12f32 },
+            if dir.z.abs() > 1e-12 { (1.0 / dir.z) as f32 } else { 1e12f32 },
+        ];
+        let tmin_f = t_min as f32;
+        let tmax_f = t_max as f32;
+        if self.nodes[0].ray_t(orig_f, inv_f, tmin_f, tmax_f).is_none() {
             return false;
         }
         let mut stack = SmallStack::new(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni];
-            if node.count > 0 {
-                for t in &self.tris[node.start..node.start + node.count] {
+            if node.is_leaf() {
+                let s = node.start();
+                let c = node.count();
+                for t in &self.tris[s..s + c] {
                     if ray_tri(orig, dir, t.v0, t.v1, t.v2, t_min, t_max).is_some() {
                         return true;
                     }
                 }
             } else {
-                let tl = ray_aabb_t(&self.nodes[node.left].aabb, orig, inv_dir, t_min, t_max);
-                let tr = ray_aabb_t(&self.nodes[node.right].aabb, orig, inv_dir, t_min, t_max);
+                let l = node.left();
+                let r = node.right();
+                let tl = self.nodes[l].ray_t(orig_f, inv_f, tmin_f, tmax_f);
+                let tr = self.nodes[r].ray_t(orig_f, inv_f, tmin_f, tmax_f);
                 match (tl, tr) {
                     (Some(dl), Some(dr)) => {
                         if dl <= dr {
-                            stack.push(node.right);
-                            stack.push(node.left);
+                            stack.push(r);
+                            stack.push(l);
                         } else {
-                            stack.push(node.left);
-                            stack.push(node.right);
+                            stack.push(l);
+                            stack.push(r);
                         }
                     }
-                    (Some(_), None) => stack.push(node.left),
-                    (None, Some(_)) => stack.push(node.right),
+                    (Some(_), None) => stack.push(l),
+                    (None, Some(_)) => stack.push(r),
                     (None, None) => {}
                 }
             }
@@ -549,7 +698,7 @@ fn aabb_half_area(bb: &Aabb) -> f64 {
     s.x * s.y + s.y * s.z + s.z * s.x
 }
 
-fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> usize {
+fn build_node_par(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: usize, depth: usize) -> usize {
     let mut bb = Aabb::empty();
     let mut cbb = Aabb::empty();
     for t in &tris[start..end] {
@@ -560,10 +709,123 @@ fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: 
     let idx = nodes.len();
     let count = end - start;
     if count <= 4 {
-        nodes.push(BvhNode { aabb: bb, left: 0, right: 0, start, count });
+        nodes.push(BvhNode::leaf(&bb, start, count));
         return idx;
     }
 
+    let mid = partition_sah(tris, start, end, &cbb);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if depth < 3 && count >= 2048 && mid > start && mid < end {
+        let (left_slice, right_slice) = tris[start..end].split_at_mut(mid - start);
+        let (mut l_nodes, mut r_nodes) = std::thread::scope(|s| {
+            let hl = s.spawn(|| {
+                let mut ln = Vec::with_capacity(left_slice.len() * 2);
+                build_node_local(left_slice, &mut ln, 0, left_slice.len(), start, depth + 1);
+                ln
+            });
+            let hr = s.spawn(|| {
+                let mut rn = Vec::with_capacity(right_slice.len() * 2);
+                build_node_local(right_slice, &mut rn, 0, right_slice.len(), mid, depth + 1);
+                rn
+            });
+            (hl.join().unwrap(), hr.join().unwrap())
+        });
+        let left_base = idx + 1;
+        let right_base = left_base + l_nodes.len();
+        for n in &mut l_nodes {
+            if !n.is_leaf() {
+                n.a += left_base as u32;
+                n.b += left_base as u32;
+            }
+        }
+        for n in &mut r_nodes {
+            if !n.is_leaf() {
+                n.a += right_base as u32;
+                n.b += right_base as u32;
+            }
+        }
+        nodes.push(BvhNode::internal(&bb, left_base, right_base));
+        nodes.extend_from_slice(&l_nodes);
+        nodes.extend_from_slice(&r_nodes);
+        return idx;
+    }
+
+    nodes.push(BvhNode::internal(&bb, 0, 0));
+    let left = build_node_par(tris, nodes, start, mid, depth + 1);
+    let right = build_node_par(tris, nodes, mid, end, depth + 1);
+    nodes[idx].a = left as u32;
+    nodes[idx].b = right as u32;
+    idx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_node_local(
+    tris: &mut [BvhTri],
+    nodes: &mut Vec<BvhNode>,
+    start: usize,
+    end: usize,
+    global_offset: usize,
+    depth: usize,
+) -> usize {
+    let mut bb = Aabb::empty();
+    let mut cbb = Aabb::empty();
+    for t in &tris[start..end] {
+        bb.expand(t.aabb.min);
+        bb.expand(t.aabb.max);
+        cbb.expand(t.centroid);
+    }
+    let idx = nodes.len();
+    let count = end - start;
+    if count <= 4 {
+        nodes.push(BvhNode::leaf(&bb, global_offset + start, count));
+        return idx;
+    }
+    let mid = partition_sah(tris, start, end, &cbb);
+    if depth < 3 && count >= 2048 && mid > start && mid < end {
+        let (left_slice, right_slice) = tris[start..end].split_at_mut(mid - start);
+        let (mut l_nodes, mut r_nodes) = std::thread::scope(|s| {
+            let hl = s.spawn(|| {
+                let mut ln = Vec::with_capacity(left_slice.len() * 2);
+                build_node_local(left_slice, &mut ln, 0, left_slice.len(), global_offset + start, depth + 1);
+                ln
+            });
+            let hr = s.spawn(|| {
+                let mut rn = Vec::with_capacity(right_slice.len() * 2);
+                build_node_local(right_slice, &mut rn, 0, right_slice.len(), global_offset + mid, depth + 1);
+                rn
+            });
+            (hl.join().unwrap(), hr.join().unwrap())
+        });
+        let left_base = idx + 1;
+        let right_base = left_base + l_nodes.len();
+        for n in &mut l_nodes {
+            if !n.is_leaf() {
+                n.a += left_base as u32;
+                n.b += left_base as u32;
+            }
+        }
+        for n in &mut r_nodes {
+            if !n.is_leaf() {
+                n.a += right_base as u32;
+                n.b += right_base as u32;
+            }
+        }
+        nodes.push(BvhNode::internal(&bb, left_base, right_base));
+        nodes.extend_from_slice(&l_nodes);
+        nodes.extend_from_slice(&r_nodes);
+        return idx;
+    }
+    nodes.push(BvhNode::internal(&bb, 0, 0));
+    let left = build_node_local(tris, nodes, start, mid, global_offset, depth + 1);
+    let right = build_node_local(tris, nodes, mid, end, global_offset, depth + 1);
+    nodes[idx].a = left as u32;
+    nodes[idx].b = right as u32;
+    idx
+}
+
+fn partition_sah(tris: &mut [BvhTri], start: usize, end: usize, cbb: &Aabb) -> usize {
+    let count = end - start;
     // 8-bin Surface Area Heuristic (SAH) across all 3 axes
     const BINS: usize = 8;
     let csize = cbb.size();
@@ -653,38 +915,7 @@ fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<BvhNode>, start: usize, end: 
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
-
-    nodes.push(BvhNode { aabb: bb, left: 0, right: 0, start: 0, count: 0 });
-    let left = build_node(tris, nodes, start, mid);
-    let right = build_node(tris, nodes, mid, end);
-    nodes[idx].left = left;
-    nodes[idx].right = right;
-    idx
-}
-
-#[inline]
-fn aabb_dist_sq(bb: &Aabb, p: Vec3) -> f64 {
-    let dx = (bb.min.x - p.x).max(0.0).max(p.x - bb.max.x);
-    let dy = (bb.min.y - p.y).max(0.0).max(p.y - bb.max.y);
-    let dz = (bb.min.z - p.z).max(0.0).max(p.z - bb.max.z);
-    dx * dx + dy * dy + dz * dz
-}
-
-#[inline]
-fn ray_aabb_t(bb: &Aabb, orig: Vec3, inv: Vec3, mut tmin: f64, mut tmax: f64) -> Option<f64> {
-    let tx1 = (bb.min.x - orig.x) * inv.x;
-    let tx2 = (bb.max.x - orig.x) * inv.x;
-    tmin = tmin.max(tx1.min(tx2));
-    tmax = tmax.min(tx1.max(tx2));
-    let ty1 = (bb.min.y - orig.y) * inv.y;
-    let ty2 = (bb.max.y - orig.y) * inv.y;
-    tmin = tmin.max(ty1.min(ty2));
-    tmax = tmax.min(ty1.max(ty2));
-    let tz1 = (bb.min.z - orig.z) * inv.z;
-    let tz2 = (bb.max.z - orig.z) * inv.z;
-    tmin = tmin.max(tz1.min(tz2));
-    tmax = tmax.min(tz1.max(tz2));
-    if tmax >= tmin { Some(tmin) } else { None }
+    mid
 }
 
 #[inline]

@@ -176,32 +176,79 @@ const AW3: [i8; 12] = [
 const AS3: f32 = 6.936418409e-04;
 const AB3: f32 = 0.053129;
 
+/// Hardware ARM64 NEON 16-wide `i8 x i8 -> i32` dot product (bit-exact with scalar `i32` sum!).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot16_i8(a: &[i8; 16], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let va = vld1q_s8(a.as_ptr());
+        let vb = vld1q_s8(b.as_ptr());
+        let lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+        let hi = vmull_high_s8(va, vb);
+        let sum32 = vaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi));
+        vaddvq_s32(sum32)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn dot16_i8(a: &[i8; 16], b: &[i8]) -> i32 {
+    let mut acc = 0i32;
+    for i in 0..16 {
+        acc += (a[i] as i32) * (b[i] as i32);
+    }
+    acc
+}
+
+/// Hardware ARM64 NEON 24-wide `i8 x i8 -> i32` dot product (16 + 8 lanes, bit-exact!).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot24_i8(a: &[i8; 24], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let va0 = vld1q_s8(a.as_ptr());
+        let vb0 = vld1q_s8(b.as_ptr());
+        let lo0 = vmull_s8(vget_low_s8(va0), vget_low_s8(vb0));
+        let hi0 = vmull_high_s8(va0, vb0);
+        let va1 = vld1_s8(a.as_ptr().add(16));
+        let vb1 = vld1_s8(b.as_ptr().add(16));
+        let lo1 = vmull_s8(va1, vb1);
+        let s32 = vaddq_s32(vaddq_s32(vpaddlq_s16(lo0), vpaddlq_s16(hi0)), vpaddlq_s16(lo1));
+        vaddvq_s32(s32)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn dot24_i8(a: &[i8; 24], b: &[i8]) -> i32 {
+    let mut acc = 0i32;
+    for i in 0..24 {
+        acc += (a[i] as i32) * (b[i] as i32);
+    }
+    acc
+}
+
 /// Predict calibrated, noise-free cosine-weighted hemisphere AO in `[0.0, 1.0]`.
 #[inline]
 pub fn predict_sdf_ao(feat: &[f64; AO_FEATURES]) -> f64 {
-    let mut xq = [0i32; AO_FEATURES];
+    let mut xq = [0i8; AO_FEATURES];
     for i in 0..AO_FEATURES {
-        xq[i] = (feat[i] * 127.0).round().clamp(-127.0, 127.0) as i32;
+        xq[i] = (feat[i] * 127.0).round().clamp(-127.0, 127.0) as i8;
     }
-    let mut h1q = [0i32; 24];
+    let mut h1q = [0i8; 24];
     for o in 0..24 {
         let row = o * 16;
-        let mut acc = 0i32;
-        for i in 0..16 {
-            acc += xq[i] * (AW1[row + i] as i32);
-        }
+        let acc = dot16_i8(&xq, &AW1[row..row + 16]);
         let v = (acc as f32) * AS1 + AB1[o];
         if v > 0.0 {
-            h1q[o] = (v * AA1).round().clamp(0.0, 127.0) as i32;
+            h1q[o] = (v * AA1).round().clamp(0.0, 127.0) as i8;
         }
     }
     let mut h2q = [0i32; 12];
     for o in 0..12 {
         let row = o * 24;
-        let mut acc = 0i32;
-        for i in 0..24 {
-            acc += h1q[i] * (AW2[row + i] as i32);
-        }
+        let acc = dot24_i8(&h1q, &AW2[row..row + 24]);
         let v = (acc as f32) * AS2 + AB2[o];
         if v > 0.0 {
             h2q[o] = (v * AA2).round().clamp(0.0, 127.0) as i32;

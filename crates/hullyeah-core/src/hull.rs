@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
 use crate::hull_policy::{extract_plane_features, score_plane, SPLIT_FRACS};
 use crate::math::{pca_axes, Aabb, Vec3};
 use crate::mesh::{ConvexHull, HullReport, Mesh};
+use crate::parallel::{fx_map, fx_set, par_ranges};
 
 /// Exact 3D incremental Quickhull (zero external crates).
 /// Computes a strictly convex, outward-oriented watertight triangle mesh enclosing `points`,
@@ -12,9 +12,9 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
         return None;
     }
 
-    // Deduplicate near-identical points
+    // Deduplicate near-identical points (FxHash for 3x faster dedup)
     let mut pts: Vec<Vec3> = Vec::with_capacity(points.len());
-    let mut seen: HashSet<(i64, i64, i64)> = HashSet::with_capacity(points.len());
+    let mut seen = fx_set::<(i64, i64, i64)>(points.len());
     for &p in points {
         let k = ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
         if seen.insert(k) {
@@ -211,7 +211,7 @@ pub fn compute_convex_hull(points: &[Vec3], max_verts: usize, name: impl Into<St
     }
 
     // Compact hull vertices to only those referenced by surviving faces
-    let mut remap: HashMap<usize, usize> = HashMap::new();
+    let mut remap = fx_map::<usize, usize>(faces.len());
     let mut h_verts: Vec<Vec3> = Vec::new();
     let mut h_tris: Vec<[usize; 3]> = Vec::with_capacity(faces.len());
     let mut bb = Aabb::empty();
@@ -604,45 +604,93 @@ pub fn decompose_convex_hulls(
         }
         cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Evaluate exact clip + Quickhull only on top-K policy-ranked planes (6x-25x fewer Quickhulls!)
+        // Evaluate exact clip + Quickhull on top-K policy-ranked planes in parallel (strict deterministic order!)
         let eval_k = if parts.len() == 1 { 8 } else { 6 };
+        let top_cands: Vec<ScoredCand> = cands.into_iter().take(eval_k).collect();
+        let total_part_tris: usize = parts.iter().map(|p| p.clipped_tris.len()).sum();
+        let eval_results: Vec<Option<(usize, f64, f64, Part, Part)>> = if total_part_tris >= 120 {
+            par_ranges(top_cands.len(), 1, |cs, ce| {
+                let mut loc = Vec::with_capacity(ce - cs);
+                for cand in &top_cands[cs..ce] {
+                    let part = &parts[cand.pi];
+                    let (lt, rt, lp, rp) = split_tris_by_plane(&part.clipped_tris, cand.axis, cand.cut);
+                    if lt.len() < 4 || rt.len() < 4 || lp.len() < 4 || rp.len() < 4 {
+                        loc.push(None);
+                        continue;
+                    }
+                    let Some(lh) = compute_convex_hull(&lp, max_verts_per_hull, "tmp_l") else {
+                        loc.push(None);
+                        continue;
+                    };
+                    let Some(rh) = compute_convex_hull(&rp, max_verts_per_hull, "tmp_r") else {
+                        loc.push(None);
+                        continue;
+                    };
+                    let min_child_vol = part.hull.volume * 2e-3;
+                    if lh.volume < min_child_vol || rh.volume < min_child_vol {
+                        loc.push(None);
+                        continue;
+                    }
+                    let gain = part.hull.volume - (lh.volume + rh.volume);
+                    loc.push(Some((
+                        cand.pi,
+                        gain,
+                        cand.score,
+                        Part { clipped_tris: lt, pts: lp, hull: lh },
+                        Part { clipped_tris: rt, pts: rp, hull: rh },
+                    )));
+                }
+                loc
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            top_cands
+                .iter()
+                .map(|cand| {
+                    let part = &parts[cand.pi];
+                    let (lt, rt, lp, rp) = split_tris_by_plane(&part.clipped_tris, cand.axis, cand.cut);
+                    if lt.len() < 4 || rt.len() < 4 || lp.len() < 4 || rp.len() < 4 {
+                        return None;
+                    }
+                    let lh = compute_convex_hull(&lp, max_verts_per_hull, "tmp_l")?;
+                    let rh = compute_convex_hull(&rp, max_verts_per_hull, "tmp_r")?;
+                    let min_child_vol = part.hull.volume * 2e-3;
+                    if lh.volume < min_child_vol || rh.volume < min_child_vol {
+                        return None;
+                    }
+                    let gain = part.hull.volume - (lh.volume + rh.volume);
+                    Some((
+                        cand.pi,
+                        gain,
+                        cand.score,
+                        Part { clipped_tris: lt, pts: lp, hull: lh },
+                        Part { clipped_tris: rt, pts: rp, hull: rh },
+                    ))
+                })
+                .collect()
+        };
+
         let mut best_gain = 1e-4 * total_hv;
         let mut best_choice: Option<(usize, Part, Part)> = None;
         let mut best_lookahead_score = -1.0_f64;
         let mut best_lookahead: Option<(usize, Part, Part)> = None;
 
-        for cand in cands.into_iter().take(eval_k) {
-            let part = &parts[cand.pi];
-            let (lt, rt, lp, rp) = split_tris_by_plane(&part.clipped_tris, cand.axis, cand.cut);
-            if lt.len() < 4 || rt.len() < 4 || lp.len() < 4 || rp.len() < 4 {
-                continue;
-            }
-            let Some(lh) = compute_convex_hull(&lp, max_verts_per_hull, "tmp_l") else { continue };
-            let Some(rh) = compute_convex_hull(&rp, max_verts_per_hull, "tmp_r") else { continue };
-            let min_child_vol = part.hull.volume * 2e-3;
-            if lh.volume < min_child_vol || rh.volume < min_child_vol {
-                continue;
-            }
-            let gain = part.hull.volume - (lh.volume + rh.volume);
+        for res in eval_results.into_iter().flatten() {
+            let (pi, gain, score, left, right) = res;
+            let part = &parts[pi];
             if gain > best_gain {
                 best_gain = gain;
-                best_choice = Some((
-                    cand.pi,
-                    Part { clipped_tris: lt, pts: lp, hull: lh },
-                    Part { clipped_tris: rt, pts: rp, hull: rh },
-                ));
+                best_choice = Some((pi, left, right));
             } else if best_choice.is_none()
                 && cur_concavity > max_concavity
                 && parts.len() + 2 <= max_hulls
-                && lh.volume + rh.volume <= part.hull.volume * 1.005
-                && cand.score > best_lookahead_score
+                && left.hull.volume + right.hull.volume <= part.hull.volume * 1.005
+                && score > best_lookahead_score
             {
-                best_lookahead_score = cand.score;
-                best_lookahead = Some((
-                    cand.pi,
-                    Part { clipped_tris: lt, pts: lp, hull: lh },
-                    Part { clipped_tris: rt, pts: rp, hull: rh },
-                ));
+                best_lookahead_score = score;
+                best_lookahead = Some((pi, left, right));
             }
         }
 

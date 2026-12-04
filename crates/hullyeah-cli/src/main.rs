@@ -33,6 +33,7 @@ fn main() {
         }
         "inspect" => run_inspect(&args[1..]),
         "eval" => run_eval(&args[1..]),
+        "batch" => run_batch(&args[1..]),
         other => {
             eprintln!("unknown subcommand '{other}'");
             print_usage();
@@ -356,6 +357,157 @@ fn encode_export(
     }
 }
 
+fn run_batch(args: &[String]) {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let mut strict = true;
+    let mut quiet = false;
+    let mut ue_cm = false;
+    let mut include_hulls = true;
+    let mut out_dir: Option<String> = None;
+    let mut out_fmt = "glb".to_string();
+    let mut jobs: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut inline_chunks: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => strict = true,
+            "--no-strict" => strict = false,
+            "-q" | "--quiet" => quiet = true,
+            "--ue" => ue_cm = true,
+            "--no-hulls" => include_hulls = false,
+            "--out-dir" | "-o" => out_dir = Some(require_arg(args, &mut i, "--out-dir")),
+            "--out-fmt" | "--fmt" => out_fmt = require_arg(args, &mut i, "--out-fmt").to_ascii_lowercase(),
+            "--jobs" | "-j" => {
+                let raw = require_arg(args, &mut i, "--jobs");
+                jobs = raw.parse::<usize>().unwrap_or(0).clamp(1, 64);
+            }
+            "-e" | "--expr" => inline_chunks.push(require_arg(args, &mut i, "-e")),
+            other if !other.starts_with('-') => files.push(other.to_string()),
+            other => {
+                eprintln!("unknown flag for batch: {other}");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    if files.is_empty() {
+        eprintln!("batch requires one or more input mesh files");
+        process::exit(2);
+    }
+    if let Some(ref dir) = out_dir {
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("failed creating --out-dir '{dir}': {e}");
+            process::exit(1);
+        }
+    }
+    let pipe_code = inline_chunks.join("\n");
+    let t0 = Instant::now();
+    let next_idx = AtomicUsize::new(0);
+    let ok_cnt = AtomicUsize::new(0);
+    let fail_cnt = AtomicUsize::new(0);
+    let workers = jobs.min(files.len()).max(1);
+    if workers > 1 {
+        hullyeah_core::parallel::set_inner_parallel_disabled(true);
+    }
+
+    let errors: Vec<String> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local_errs = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= files.len() {
+                        break;
+                    }
+                    let path = &files[idx];
+                    let bytes = match fs::read(path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            fail_cnt.fetch_add(1, Ordering::Relaxed);
+                            local_errs.push(format!("{path}: read failed: {e}"));
+                            continue;
+                        }
+                    };
+                    let stem = Path::new(path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset");
+                    let ext = Path::new(path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("glb")
+                        .to_ascii_lowercase();
+                    let mut sess = Session::new();
+                    if let Err(e) = sess.load_bytes(stem, &ext, &bytes) {
+                        fail_cnt.fetch_add(1, Ordering::Relaxed);
+                        local_errs.push(format!("{path}: load failed: {e}"));
+                        continue;
+                    }
+                    if !pipe_code.trim().is_empty() {
+                        let rep = sess.eval(&pipe_code, strict);
+                        if !rep.ok {
+                            fail_cnt.fetch_add(1, Ordering::Relaxed);
+                            let msg = rep.errors.join("; ");
+                            local_errs.push(format!("{path}: {msg}"));
+                            continue;
+                        }
+                    }
+                    if let Some(ref dir) = out_dir {
+                        match encode_export(&sess.asset, &out_fmt, include_hulls, ue_cm) {
+                            Ok(out_bytes) => {
+                                let out_ext = match out_fmt.as_str() {
+                                    "studio" | "normal_png" | "ao_png" | "albedo_png" | "orm_png" | "zebra_png" | "zebra" => "png",
+                                    "usda_ue" => "usda",
+                                    "mjcf" => "xml",
+                                    other => other,
+                                };
+                                let dest = Path::new(dir).join(format!("{stem}_{idx:04}.{out_ext}"));
+                                if let Err(e) = fs::write(&dest, out_bytes) {
+                                    fail_cnt.fetch_add(1, Ordering::Relaxed);
+                                    local_errs.push(format!("{path}: write failed: {e}"));
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                fail_cnt.fetch_add(1, Ordering::Relaxed);
+                                local_errs.push(format!("{path}: export failed: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+                local_errs
+            }));
+        }
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let passed = ok_cnt.load(Ordering::Relaxed);
+    let failed = fail_cnt.load(Ordering::Relaxed);
+    let rate = (files.len() as f64) / (elapsed_ms / 1000.0).max(1e-6);
+    if !quiet {
+        println!(
+            "BATCH [{elapsed_ms:.1}ms | {rate:.1} meshes/s | workers={workers}] ok={passed}/{} fail={failed}",
+            files.len()
+        );
+    }
+    for e in &errors {
+        eprintln!("ERR {e}");
+    }
+    if failed > 0 {
+        process::exit(3);
+    }
+}
+
 fn print_usage() {
     println!(
         r#"hullyeah {VERSION} — pure-Rust headless 3D scan, CAD & robotics mesh conditioner
@@ -366,6 +518,8 @@ USAGE:
   hullyeah inspect [--unit m|cm|mm|um|in|ft] [--in-fmt glb|obj|stl] [--json] <file|->
   hullyeah eval [--in <file|->] [--in-fmt glb|obj|stl] [--unit m|cm|mm|um|in|ft] [--out-unit m|cm|mm|um|in|ft]
                 [-e <pipe_code>] [--strict|--no-strict] [--json] [-q|--quiet] [exports...] [script.hull|-]
+  hullyeah batch [--out-dir <dir>] [--out-fmt glb|obj|stl|usda|mjcf|urdf|png|zebra] [--jobs N]
+                 [--strict|--no-strict] [-q|--quiet] -e <pipe_code> <files...>
 
 STREAMING & EXPORTS (pass `-` as path to stream raw bytes to stdout; diagnostics route to stderr):
   --out <file|-> [--out-fmt <fmt>] Auto-detects format by extension (or --out-fmt / glb for `-`)

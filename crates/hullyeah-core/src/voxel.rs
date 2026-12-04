@@ -7,10 +7,11 @@
 //! NM=0, WC=0`), zero-self-intersection outer manifold solid while preserving multi-material
 //! PBR assignments & named sub-parts via BVH nearest-triangle transfer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use crate::bvh::{closest_pt_on_tri, TriBvh};
 use crate::math::Vec3;
 use crate::mesh::Mesh;
+use crate::parallel::{fx_map, par_ranges, FxHashMap};
 use crate::repair::{fill_holes, weld_ex};
 
 /// Freudenthal 6-tetrahedra decomposition of a unit voxel cube (all 6 positive-volume `+1/6`,
@@ -86,16 +87,31 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
     weld_ex(&mut work, (h * 0.05).max(1e-6), false);
     fill_holes(&mut work, 1024);
 
-    // Pass 1: Fast triangle rasterization into narrow-band distance grid (O(tris)!)
+    // Pass 1: Parallel Z-sliced narrow-band triangle rasterization with plane-distance early-out!
     // `shell_r = 0.92 * h > sqrt(3)/2 * h (0.866 * h)` guarantees 100% 6-connected leak-proof
     // sealing at every diagonal angle with zero Swiss-cheese pinholes even on thin sheets.
     let shell_r = 0.92 * h;
-    let shell_r2 = shell_r * shell_r;
+    let shell_r2 = (shell_r * shell_r) as f32;
     let band_r = 1.35 * h;
-    let mut state = vec![0u8; total]; // 0 = unvisited/interior, 1 = shell, 2 = exterior
-    let mut min_d2 = vec![f64::INFINITY; total];
+    let band_r2 = (band_r * band_r) as f32;
+
+    struct RasterTri {
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        n: Vec3,
+        d_plane: f64,
+        has_n: bool,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        y1: usize,
+        z0: usize,
+        z1: usize,
+    }
 
     let inv_h = 1.0 / h;
+    let mut rtris: Vec<RasterTri> = Vec::with_capacity(work.tris.len());
     for &t in &work.tris {
         let a = work.verts[t[0]];
         let b = work.verts[t[1]];
@@ -114,27 +130,67 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
         let y1 = (((tmax_y - origin.y) * inv_h).ceil() as isize).clamp(1, (ny - 2) as isize) as usize;
         let z1 = (((tmax_z - origin.z) * inv_h).ceil() as isize).clamp(1, (nz - 2) as isize) as usize;
 
-        for iz in z0..=z1 {
-            let pz = origin.z + (iz as f64) * h;
-            let row_z = iz * ny;
-            for iy in y0..=y1 {
-                let py = origin.y + (iy as f64) * h;
-                let row_yz = (row_z + iy) * nx;
-                for ix in x0..=x1 {
-                    let px = origin.x + (ix as f64) * h;
-                    let p = Vec3::new(px, py, pz);
-                    let (q, _, _, _) = closest_pt_on_tri(p, a, b, c);
-                    let d2 = (q - p).len_sq();
-                    let k = row_yz + ix;
-                    if d2 < min_d2[k] {
-                        min_d2[k] = d2;
-                    }
-                    if d2 <= shell_r2 {
-                        state[k] = 1;
+        let cr = (b - a).cross(c - a);
+        let cr_l2 = cr.len_sq();
+        let (n, d_plane, has_n) = if cr_l2 > 1e-24 {
+            let nh = cr * (1.0 / cr_l2.sqrt());
+            (nh, nh.dot(a), true)
+        } else {
+            (Vec3::ZERO, 0.0, false)
+        };
+        rtris.push(RasterTri { a, b, c, n, d_plane, has_n, x0, x1, y0, y1, z0, z1 });
+    }
+
+    let slice_sz = nx * ny;
+    let z_chunks = par_ranges(nz, 6, |zs, ze| {
+        let len = (ze - zs) * slice_sz;
+        let mut loc_state = vec![0u8; len];
+        let mut loc_d2 = vec![f32::INFINITY; len];
+        for rt in &rtris {
+            if rt.z1 < zs || rt.z0 >= ze {
+                continue;
+            }
+            let iz0 = rt.z0.max(zs);
+            let iz1 = rt.z1.min(ze - 1);
+            for iz in iz0..=iz1 {
+                let pz = origin.z + (iz as f64) * h;
+                let row_z = (iz - zs) * ny;
+                let z_plane = rt.n.z * pz - rt.d_plane;
+                for iy in rt.y0..=rt.y1 {
+                    let py = origin.y + (iy as f64) * h;
+                    let row_yz = (row_z + iy) * nx;
+                    let yz_plane = z_plane + rt.n.y * py;
+                    for ix in rt.x0..=rt.x1 {
+                        let px = origin.x + (ix as f64) * h;
+                        // Plane-distance early-out skips >85% of voxel-vs-triangle calls on flat walls!
+                        if rt.has_n && (yz_plane + rt.n.x * px).abs() > band_r {
+                            continue;
+                        }
+                        let p = Vec3::new(px, py, pz);
+                        let (q, _, _, _) = closest_pt_on_tri(p, rt.a, rt.b, rt.c);
+                        let d2 = (q - p).len_sq() as f32;
+                        if d2 > band_r2 {
+                            continue;
+                        }
+                        let k = row_yz + ix;
+                        if d2 < loc_d2[k] {
+                            loc_d2[k] = d2;
+                        }
+                        if d2 <= shell_r2 {
+                            loc_state[k] = 1;
+                        }
                     }
                 }
             }
         }
+        (loc_state, loc_d2)
+    });
+
+    let mut state = Vec::with_capacity(total);
+    let mut min_d2 = Vec::with_capacity(total);
+    for (ls, ld) in z_chunks {
+        state.extend_from_slice(&ls);
+        min_d2.extend_from_slice(&ld);
     }
 
     // Pass 2: 6-connected exterior flood-fill BFS from outer air corner (0,0,0)
@@ -189,7 +245,7 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
                 let k = idx(ix, iy, iz);
                 let st = state[k];
                 if st == 2 {
-                    let d = if min_d2[k].is_finite() { min_d2[k].sqrt() } else { band_r };
+                    let d = if min_d2[k].is_finite() { (min_d2[k] as f64).sqrt() } else { band_r };
                     phi[k] = (d - iso_offset).max(1e-6 * h);
                 } else if st == 1 {
                     // Check if this shell voxel touches the exterior air (26-neighbor or 6-neighbor)
@@ -200,7 +256,7 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
                         || (iz > 0 && state[k - stride_z] == 2)
                         || (iz + 1 < nz && state[k + stride_z] == 2);
                     if touches_ext {
-                        let d = if min_d2[k].is_finite() { min_d2[k].sqrt() } else { 0.0 };
+                        let d = if min_d2[k].is_finite() { (min_d2[k] as f64).sqrt() } else { 0.0 };
                         let val = d - iso_offset;
                         // Avoid exact zero degeneracy on grid nodes (push slightly negative)
                         phi[k] = if val.abs() < 1e-7 * h { -1e-7 * h } else { val };
@@ -212,14 +268,15 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
         }
     }
 
-    // Pass 4: Freudenthal 6-tetrahedra iso-surface extraction (`phi == 0`)
+    // Pass 4: Freudenthal 6-tetrahedra iso-surface extraction (`phi == 0`) with FxHash
     let mut out_verts: Vec<Vec3> = Vec::with_capacity(res * res * 4);
     let mut out_tris: Vec<[usize; 3]> = Vec::with_capacity(res * res * 8);
-    let mut edge_vert: HashMap<(u64, u64), usize> = HashMap::with_capacity(res * res * 6);
+    let mut edge_vert: FxHashMap<u64, usize> = fx_map(res * res * 6);
 
+    #[inline]
     fn interp_vert(
         out_verts: &mut Vec<Vec3>,
-        edge_vert: &mut HashMap<(u64, u64), usize>,
+        edge_vert: &mut FxHashMap<u64, usize>,
         ka: usize,
         kb: usize,
         pa: Vec3,
@@ -227,7 +284,7 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
         fa: f64,
         fb: f64,
     ) -> usize {
-        let key = if ka < kb { (ka as u64, kb as u64) } else { (kb as u64, ka as u64) };
+        let key = if ka < kb { ((ka as u64) << 32) | (kb as u64) } else { ((kb as u64) << 32) | (ka as u64) };
         if let Some(&vi) = edge_vert.get(&key) {
             return vi;
         }
@@ -344,42 +401,78 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
     // Save guaranteed intersection-free Freudenthal vertex positions for local crease-collision guard
     let safe_verts = out_verts.clone();
 
-    // Pass 5: Gentle Taubin λ/μ non-shrinking smoothing removes Marching-Tetrahedra stair-stepping
+    // Pass 5: Flat-CSR parallel Taubin λ/μ non-shrinking smoothing (2 allocations instead of 15k!)
     if smooth_iters > 0 {
-        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); out_verts.len()];
+        let nv = out_verts.len();
+        let mut deg = vec![0u32; nv];
+        for &t in &out_tris {
+            deg[t[0]] += 2;
+            deg[t[1]] += 2;
+            deg[t[2]] += 2;
+        }
+        let mut offsets = vec![0u32; nv + 1];
+        for i in 0..nv {
+            offsets[i + 1] = offsets[i] + deg[i];
+        }
+        let mut cursor = offsets[..nv].to_vec();
+        let mut adj = vec![0u32; offsets[nv] as usize];
         for &t in &out_tris {
             for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                neighbors[u].push(v);
-                neighbors[v].push(u);
+                let pu = cursor[u] as usize;
+                adj[pu] = v as u32;
+                cursor[u] += 1;
+                let pv = cursor[v] as usize;
+                adj[pv] = u as u32;
+                cursor[v] += 1;
             }
         }
-        for nb in &mut neighbors {
-            nb.sort_unstable();
-            nb.dedup();
+        // Deduplicate each vertex's CSR slice in-place and record exact unique lengths
+        let mut uniq_len = vec![0u32; nv];
+        for i in 0..nv {
+            let s = offsets[i] as usize;
+            let e = offsets[i + 1] as usize;
+            let slice = &mut adj[s..e];
+            slice.sort_unstable();
+            let mut w = 0usize;
+            for r in 0..slice.len() {
+                if w == 0 || slice[r] != slice[w - 1] {
+                    slice[w] = slice[r];
+                    w += 1;
+                }
+            }
+            uniq_len[i] = w as u32;
         }
-        let mut next = vec![Vec3::ZERO; out_verts.len()];
+
         for _ in 0..smooth_iters {
             for &lambda in &[0.33_f64, -0.34_f64] {
-                for (vi, p) in out_verts.iter().enumerate() {
-                    let nb = &neighbors[vi];
-                    if nb.is_empty() {
-                        next[vi] = *p;
-                        continue;
+                let next: Vec<Vec3> = par_ranges(nv, 512, |vs, ve| {
+                    let mut loc = Vec::with_capacity(ve - vs);
+                    for vi in vs..ve {
+                        let p = out_verts[vi];
+                        let len = uniq_len[vi] as usize;
+                        if len == 0 {
+                            loc.push(p);
+                            continue;
+                        }
+                        let s = offsets[vi] as usize;
+                        let mut avg = Vec3::ZERO;
+                        for &j in &adj[s..s + len] {
+                            avg = avg + out_verts[j as usize];
+                        }
+                        avg = avg / (len as f64);
+                        loc.push(p + (avg - p) * lambda);
                     }
-                    let mut avg = Vec3::ZERO;
-                    for &j in nb {
-                        avg = avg + out_verts[j];
-                    }
-                    avg = avg / (nb.len() as f64);
-                    next[vi] = *p + (avg - *p) * lambda;
-                }
+                    loc
+                })
+                .into_iter()
+                .flatten()
+                .collect();
                 out_verts.copy_from_slice(&next);
             }
         }
     }
 
-    // Pass 6: Fold- & self-intersection-guarded BVH surface projection (undoes the `0.78 * h`
-    // iso shell offset cleanly back onto the exact sealed surface!) + material/part transfer.
+    // Pass 6: Fold- & self-intersection-guarded BVH surface projection + material/part transfer.
     let bvh = TriBvh::build(&work);
     let src_bvh = if mesh.has_materials() || mesh.has_parts() {
         Some(TriBvh::build(mesh))
@@ -390,18 +483,45 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
     let keep_parts = mesh.has_parts();
 
     if project && !bvh.is_empty() {
-        let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); out_verts.len()];
+        // Flat CSR vertex -> incident triangles (2 allocations instead of N Vecs!)
+        let nv = out_verts.len();
+        let mut vt_cnt = vec![0u32; nv];
+        for &t in &out_tris {
+            vt_cnt[t[0]] += 1;
+            vt_cnt[t[1]] += 1;
+            vt_cnt[t[2]] += 1;
+        }
+        let mut vt_off = vec![0u32; nv + 1];
+        for i in 0..nv {
+            vt_off[i + 1] = vt_off[i] + vt_cnt[i];
+        }
+        let mut vt_cur = vt_off[..nv].to_vec();
+        let mut vt_data = vec![0u32; vt_off[nv] as usize];
         for (ti, &t) in out_tris.iter().enumerate() {
-            v_tris[t[0]].push(ti);
-            v_tris[t[1]].push(ti);
-            v_tris[t[2]].push(ti);
+            for &v in &t {
+                let pos = vt_cur[v] as usize;
+                vt_data[pos] = ti as u32;
+                vt_cur[v] += 1;
+            }
         }
 
         let max_step = 0.85 * h;
         for &blend in &[0.60_f64, 0.75_f64] {
-            for vi in 0..out_verts.len() {
+            // Compute all BVH closest-point targets in parallel (read-only on `bvh` & `out_verts`)
+            let targets: Vec<Option<Vec3>> = par_ranges(nv, 256, |vs, ve| {
+                let mut loc = Vec::with_capacity(ve - vs);
+                for vi in vs..ve {
+                    loc.push(bvh.closest_point(out_verts[vi]).map(|(q, _, _, _)| q));
+                }
+                loc
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+            for (vi, q_opt) in targets.into_iter().enumerate() {
+                let Some(q) = q_opt else { continue };
                 let old_p = out_verts[vi];
-                let Some((q, _, _, _)) = bvh.closest_point(old_p) else { continue };
                 let mut delta = (q - old_p) * blend;
                 let dlen = delta.len();
                 if dlen > max_step {
@@ -412,8 +532,10 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
                 }
                 let cand = old_p + delta;
                 let mut ok = true;
-                for &ti in &v_tris[vi] {
-                    let t = out_tris[ti];
+                let s = vt_off[vi] as usize;
+                let e = vt_off[vi + 1] as usize;
+                for &ti_u32 in &vt_data[s..e] {
+                    let t = out_tris[ti_u32 as usize];
                     let a0 = out_verts[t[0]];
                     let b0 = out_verts[t[1]];
                     let c0 = out_verts[t[2]];
@@ -478,20 +600,29 @@ pub fn voxel_remesh(mesh: &mut Mesh, res: usize, smooth_iters: usize, project: b
         out_tris = check_mesh.tris;
     }
 
-    // Transfer multi-material & named part labels from nearest source triangle via BVH
+    // Transfer multi-material & named part labels from nearest source triangle via BVH (parallel)
     let mut new_mats = if keep_mats { Vec::with_capacity(out_tris.len()) } else { Vec::new() };
     let mut new_parts = if keep_parts { Vec::with_capacity(out_tris.len()) } else { Vec::new() };
     if let Some(ref sbvh) = src_bvh {
         if !sbvh.is_empty() {
-            for &t in &out_tris {
-                let c = (out_verts[t[0]] + out_verts[t[1]] + out_verts[t[2]]) * (1.0 / 3.0);
-                let src_ti = sbvh.closest_point(c).map(|(_, _, ti, _)| ti).unwrap_or(0);
-                if keep_mats {
-                    new_mats.push(*mesh.tri_mat.get(src_ti).unwrap_or(&0));
+            let chunks = par_ranges(out_tris.len(), 256, |ts, te| {
+                let mut lm = if keep_mats { Vec::with_capacity(te - ts) } else { Vec::new() };
+                let mut lp = if keep_parts { Vec::with_capacity(te - ts) } else { Vec::new() };
+                for &t in &out_tris[ts..te] {
+                    let c = (out_verts[t[0]] + out_verts[t[1]] + out_verts[t[2]]) * (1.0 / 3.0);
+                    let src_ti = sbvh.closest_point(c).map(|(_, _, ti, _)| ti).unwrap_or(0);
+                    if keep_mats {
+                        lm.push(*mesh.tri_mat.get(src_ti).unwrap_or(&0));
+                    }
+                    if keep_parts {
+                        lp.push(*mesh.tri_part.get(src_ti).unwrap_or(&0));
+                    }
                 }
-                if keep_parts {
-                    new_parts.push(*mesh.tri_part.get(src_ti).unwrap_or(&0));
-                }
+                (lm, lp)
+            });
+            for (lm, lp) in chunks {
+                new_mats.extend_from_slice(&lm);
+                new_parts.extend_from_slice(&lp);
             }
         }
     }

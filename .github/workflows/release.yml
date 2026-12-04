@@ -30,12 +30,12 @@ jobs:
             name: linux-aarch64
             ext: tar.gz
             features: ""
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             name: darwin-arm64
             ext: tar.gz
             features: ""
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             name: darwin-arm64-metal
             ext: tar.gz

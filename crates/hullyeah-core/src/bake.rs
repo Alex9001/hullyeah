@@ -4,12 +4,12 @@
 //! distance field + 4-tap SDF cone occlusion + 1-Lipschitz empty-sphere skip + short-range Contact BVH),
 //! eliminating Monte Carlo grain while running dramatically faster than brute-force hemisphere raytracing.
 
-use crate::ao_policy::{extract_ao_features, predict_sdf_ao};
+use crate::ao_policy::eval_sdf_ao_fast;
 use crate::bvh::TriBvh;
 use crate::io::encode_png;
 use crate::math::{Aabb, Vec2, Vec3};
 use crate::mesh::{BakeReport, Mesh};
-use crate::parallel::{fx_map, par_chunks_mut, par_ranges};
+use crate::parallel::{fx_map, par_chunks_mut};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AoMode {
@@ -27,6 +27,9 @@ pub struct SdfGrid {
     min: Vec3,
     pub voxel: f64,
     inv_voxel: f64,
+    min_f: [f32; 3],
+    voxel_f: f32,
+    inv_voxel_f: f32,
     data: Vec<f32>,
 }
 
@@ -57,10 +60,7 @@ impl SdfGrid {
             let a = mesh.verts[t[0]];
             let b = mesh.verts[t[1]];
             let c = mesh.verts[t[2]];
-            let ab = (b - a).len();
-            let ac = (c - a).len();
-            let bc = (c - b).len();
-            let max_e = ab.max(ac).max(bc);
+            let max_e = (b - a).len_sq().max((c - a).len_sq()).max((c - b).len_sq()).sqrt();
             let n_sub = ((max_e / step).ceil() as usize).clamp(1, 24);
             let inv_n = 1.0 / n_sub as f64;
 
@@ -138,7 +138,66 @@ impl SdfGrid {
             *val = val.max(0.0).sqrt() * v_f32;
         }
 
-        Self { nx, ny, nz, min, voxel, inv_voxel, data: d2 }
+        Self {
+            nx,
+            ny,
+            nz,
+            min,
+            voxel,
+            inv_voxel,
+            min_f: [min.x as f32, min.y as f32, min.z as f32],
+            voxel_f: voxel as f32,
+            inv_voxel_f: inv_voxel as f32,
+            data: d2,
+        }
+    }
+
+    /// Fast `f32`-native trilinear SDF lookup (single hoisted slice check for all 8 corners).
+    #[inline]
+    pub fn sample_f32(&self, px: f32, py: f32, pz: f32) -> f32 {
+        let gx = (px - self.min_f[0]) * self.inv_voxel_f;
+        let gy = (py - self.min_f[1]) * self.inv_voxel_f;
+        let gz = (pz - self.min_f[2]) * self.inv_voxel_f;
+
+        let mx = (self.nx - 1) as f32;
+        let my = (self.ny - 1) as f32;
+        let mz = (self.nz - 1) as f32;
+
+        let cx = gx.clamp(0.0, mx);
+        let cy = gy.clamp(0.0, my);
+        let cz = gz.clamp(0.0, mz);
+
+        let extra = if gx != cx || gy != cy || gz != cz {
+            let dx = (gx - cx) * self.voxel_f;
+            let dy = (gy - cy) * self.voxel_f;
+            let dz = (gz - cz) * self.voxel_f;
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        } else {
+            0.0
+        };
+
+        let x0 = (cx as usize).min(self.nx - 2);
+        let y0 = (cy as usize).min(self.ny - 2);
+        let z0 = (cz as usize).min(self.nz - 2);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let tz = cz - z0 as f32;
+
+        let nx = self.nx;
+        let slice = nx * self.ny;
+        let o000 = z0 * slice + y0 * nx + x0;
+        let o010 = o000 + nx;
+        let o001 = o000 + slice;
+        let o011 = o010 + slice;
+        let d = &self.data[..=o011 + 1];
+
+        let c00 = d[o000] + (d[o000 + 1] - d[o000]) * tx;
+        let c10 = d[o010] + (d[o010 + 1] - d[o010]) * tx;
+        let c01 = d[o001] + (d[o001 + 1] - d[o001]) * tx;
+        let c11 = d[o011] + (d[o011 + 1] - d[o011]) * tx;
+        let c0 = c00 + (c10 - c00) * ty;
+        let c1 = c01 + (c11 - c01) * ty;
+        (c0 + (c1 - c0) * tz) + extra
     }
 
     /// Trilinearly sample world-space unsigned distance; points outside grid add exact box distance (1-Lipschitz).
@@ -304,7 +363,7 @@ pub fn bake_pbr_maps_with_mode(
     } else {
         Vec::new()
     };
-    // Precompute UV-space triangle descriptors once so scanline bands bake lock-free in parallel!
+    // Precompute UV-space triangle descriptors with incremental barycentric edge steps
     struct BakeTri {
         ti: usize,
         p0: Vec3,
@@ -319,13 +378,12 @@ pub fn bake_pbr_maps_with_mode(
         h0: f64,
         h1: f64,
         h2: f64,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
         x2: f64,
         y2: f64,
-        inv_denom: f64,
+        dw0_dx: f64,
+        dw0_dy: f64,
+        dw1_dx: f64,
+        dw1_dy: f64,
         min_x: usize,
         max_x: usize,
         min_y: usize,
@@ -345,6 +403,7 @@ pub fn bake_pbr_maps_with_mode(
         if denom.abs() < 1e-10 {
             continue;
         }
+        let inv_denom = 1.0 / denom;
         let min_x = (x0.min(x1).min(x2).floor() as isize).clamp(0, (w - 1) as isize) as usize;
         let max_x = (x0.max(x1).max(x2).ceil() as isize).clamp(0, (w - 1) as isize) as usize;
         let min_y = (y0.min(y1).min(y2).floor() as isize).clamp(0, (h - 1) as isize) as usize;
@@ -366,13 +425,12 @@ pub fn bake_pbr_maps_with_mode(
             h0,
             h1,
             h2,
-            x0,
-            y0,
-            x1,
-            y1,
             x2,
             y2,
-            inv_denom: 1.0 / denom,
+            dw0_dx: (y1 - y2) * inv_denom,
+            dw0_dy: (x2 - x1) * inv_denom,
+            dw1_dx: (y2 - y0) * inv_denom,
+            dw1_dy: (x0 - x2) * inv_denom,
             min_x,
             max_x,
             min_y,
@@ -380,180 +438,254 @@ pub fn bake_pbr_maps_with_mode(
         });
     }
 
-    // Parallel horizontal scanline-band baking (100% lock-free, bit-exact deterministic!)
-    let bands = par_ranges(h, 16, |ys, ye| {
-        let bh = ye - ys;
-        let n_px = bh * w;
-        let mut l_norm = vec![128u8; n_px * 3];
+    let same_mesh = std::ptr::eq(low, high);
+    let bb_sz = bb.size();
+    let bb_min_f = [bb.min.x as f32, bb.min.y as f32, bb.min.z as f32];
+    let bb_inv_sz_f = [
+        (1.0 / bb_sz.x.max(1e-5)) as f32,
+        (1.0 / bb_sz.y.max(1e-5)) as f32,
+        (1.0 / bb_sz.z.max(1e-5)) as f32,
+    ];
+    let ao_radius_f = ao_radius as f32;
+
+    // Bin triangles into horizontal scanline bands once (avoids O(bands * tris) rescanning)
+    const BAND_H: usize = 16;
+    let n_bands = (h + BAND_H - 1) / BAND_H;
+    let mut band_bins: Vec<Vec<u32>> = vec![Vec::new(); n_bands];
+    for (bi, bt) in btris.iter().enumerate() {
+        let b0 = bt.min_y / BAND_H;
+        let b1 = (bt.max_y / BAND_H).min(n_bands - 1);
+        for b in b0..=b1 {
+            band_bins[b].push(bi as u32);
+        }
+    }
+
+    // Zero-copy pre-allocated output buffers written directly by disjoint parallel horizontal workers
+    let total_px = w * h;
+    let mut norm_rgb = vec![128u8; total_px * 3];
+    let mut ao_rgb = vec![255u8; total_px * 3];
+    let mut orm_rgb = vec![0u8; total_px * 3];
+    let mut albedo_rgb = if bake_albedo { Some(vec![0u8; total_px * 3]) } else { None };
+    let mut mask = vec![false; total_px];
+
+    let bake_chunk = |ys: usize,
+                      ye: usize,
+                      l_norm: &mut [u8],
+                      l_ao: &mut [u8],
+                      l_orm: &mut [u8],
+                      mut l_alb: Option<&mut [u8]>,
+                      l_mask: &mut [bool]|
+     -> (usize, f64, f64) {
         for p in l_norm.chunks_exact_mut(3) {
             p[0] = 128;
             p[1] = 128;
             p[2] = 255;
         }
-        let mut l_ao = vec![255u8; n_px * 3];
-        let mut l_orm = vec![0u8; n_px * 3];
         for p in l_orm.chunks_exact_mut(3) {
             p[0] = 255;
             p[1] = 153;
             p[2] = 26;
         }
-        let mut l_alb = if bake_albedo {
-            let mut buf = vec![0u8; n_px * 3];
+        if let Some(ref mut buf) = l_alb {
             for p in buf.chunks_exact_mut(3) {
                 p[0] = 189;
                 p[1] = 199;
                 p[2] = 214;
             }
-            Some(buf)
-        } else {
-            None
-        };
-        let mut l_mask = vec![false; n_px];
+        }
+
         let mut l_baked = 0usize;
         let mut l_ao_sum = 0.0_f64;
         let mut l_nrm_sum = 0.0_f64;
 
-        for bt in &btris {
-            if bt.max_y < ys || bt.min_y >= ye {
-                continue;
-            }
-            let py0 = bt.min_y.max(ys);
-            let py1 = bt.max_y.min(ye - 1);
-            for py in py0..=py1 {
-                let cy = py as f64 + 0.5;
-                let row_off = (py - ys) * w;
-                for px in bt.min_x..=bt.max_x {
-                    let cx = px as f64 + 0.5;
-                    let w0 = ((bt.y1 - bt.y2) * (cx - bt.x2) + (bt.x2 - bt.x1) * (cy - bt.y2)) * bt.inv_denom;
-                    let w1 = ((bt.y2 - bt.y0) * (cx - bt.x2) + (bt.x0 - bt.x2) * (cy - bt.y2)) * bt.inv_denom;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                        continue;
-                    }
+        let b0 = ys / BAND_H;
+        let b1 = (ye - 1) / BAND_H;
+        for b in b0..=b1 {
+            let b_ys = ys.max(b * BAND_H);
+            let b_ye = ye.min((b + 1) * BAND_H);
+            for &tri_slot in &band_bins[b] {
+                let bt = &btris[tri_slot as usize];
+                let py0 = bt.min_y.max(b_ys);
+                let py1 = bt.max_y.min(b_ye - 1);
+                if py0 > py1 {
+                    continue;
+                }
+                let x_start = bt.min_x as f64 + 0.5 - bt.x2;
+                for py in py0..=py1 {
+                    let dy = py as f64 + 0.5 - bt.y2;
+                    let mut w0 = bt.dw0_dx * x_start + bt.dw0_dy * dy;
+                    let mut w1 = bt.dw1_dx * x_start + bt.dw1_dy * dy;
+                    let row_off = (py - ys) * w;
+                    for px in bt.min_x..=bt.max_x {
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                            let idx = row_off + px;
+                            let pos = bt.p0 * w0 + bt.p1 * w1 + bt.p2 * w2;
+                            let n_low_raw = bt.n0 * w0 + bt.n1 * w1 + bt.n2 * w2;
+                            let n_low = if n_low_raw.len_sq() > 1e-18 {
+                                n_low_raw.norm()
+                            } else {
+                                Vec3::new(0.0, 0.0, 1.0)
+                            };
 
-                    let idx = row_off + px;
-                    let pos = bt.p0 * w0 + bt.p1 * w1 + bt.p2 * w2;
-                    let n_low_raw = bt.n0 * w0 + bt.n1 * w1 + bt.n2 * w2;
-                    let n_low = if n_low_raw.len_sq() > 1e-18 {
-                        n_low_raw.norm()
-                    } else {
-                        Vec3::new(0.0, 0.0, 1.0)
-                    };
+                            let t_interp = bt.t0 * w0 + bt.t1 * w1 + bt.t2 * w2;
+                            let t_orth = t_interp - n_low * n_low.dot(t_interp);
+                            let t_vec = if t_orth.len_sq() > 1e-14 {
+                                t_orth.norm()
+                            } else {
+                                let up = if n_low.z.abs() < 0.9 {
+                                    Vec3::new(0.0, 0.0, 1.0)
+                                } else {
+                                    Vec3::new(1.0, 0.0, 0.0)
+                                };
+                                up.cross(n_low).norm()
+                            };
+                            let handedness = if bt.h0 * w0 + bt.h1 * w1 + bt.h2 * w2 < 0.0 { -1.0 } else { 1.0 };
+                            let b_vec = n_low.cross(t_vec) * handedness;
 
-                    let t_interp = bt.t0 * w0 + bt.t1 * w1 + bt.t2 * w2;
-                    let t_orth = t_interp - n_low * n_low.dot(t_interp);
-                    let t_vec = if t_orth.len_sq() > 1e-14 {
-                        t_orth.norm()
-                    } else {
-                        let up = if n_low.z.abs() < 0.9 {
-                            Vec3::new(0.0, 0.0, 1.0)
-                        } else {
-                            Vec3::new(1.0, 0.0, 0.0)
-                        };
-                        up.cross(n_low).norm()
-                    };
-                    let handedness = if bt.h0 * w0 + bt.h1 * w1 + bt.h2 * w2 < 0.0 { -1.0 } else { 1.0 };
-                    let b_vec = n_low.cross(t_vec) * handedness;
+                            let (p_hi, n_hi, hi_hit) = if same_mesh {
+                                (pos, n_low, Some((bt.ti, [w0, w1, w2])))
+                            } else {
+                                project_to_high_bary(&bvh, pos, n_low, max_ray_dist)
+                            };
 
-                    let (p_hi, n_hi, hi_hit) = project_to_high_bary(&bvh, pos, n_low, max_ray_dist);
+                            let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
+                            let ts_y = n_hi.dot(b_vec).clamp(-1.0, 1.0);
+                            let ts_z = n_hi.dot(n_low).clamp(-1.0, 1.0);
+                            let ts_len = (ts_x * ts_x + ts_y * ts_y + ts_z * ts_z).sqrt().max(1e-8);
+                            let nx = ts_x / ts_len;
+                            let ny = ts_y / ts_len;
+                            let nz = ts_z / ts_len;
 
-                    let ts_x = n_hi.dot(t_vec).clamp(-1.0, 1.0);
-                    let ts_y = n_hi.dot(b_vec).clamp(-1.0, 1.0);
-                    let ts_z = n_hi.dot(n_low).clamp(-1.0, 1.0);
-                    let ts_len = (ts_x * ts_x + ts_y * ts_y + ts_z * ts_z).sqrt().max(1e-8);
-                    let nx = ts_x / ts_len;
-                    let ny = ts_y / ts_len;
-                    let nz = ts_z / ts_len;
+                            l_norm[idx * 3] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            l_norm[idx * 3 + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            l_norm[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
 
-                    l_norm[idx * 3] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    l_norm[idx * 3 + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    l_norm[idx * 3 + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut l_alb, hi_hit) {
+                                let col = sample_high_albedo(high, hi_ti, hb);
+                                alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
 
-                    if let (Some(ref mut alb), Some((hi_ti, hb))) = (&mut l_alb, hi_hit) {
-                        let col = sample_high_albedo(high, hi_ti, hb);
-                        alb[idx * 3] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        alb[idx * 3 + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                        alb[idx * 3 + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    }
+                            let ao = if let Some(ref sdf) = sdf_opt {
+                                eval_sdf_ao_fast(sdf, bb_min_f, bb_inv_sz_f, p_hi, n_hi, n_low, ao_radius_f)
+                            } else {
+                                let ao_orig = p_hi + n_hi * ray_eps;
+                                let up = if n_hi.z.abs() < 0.9 {
+                                    Vec3::new(0.0, 0.0, 1.0)
+                                } else {
+                                    Vec3::new(1.0, 0.0, 0.0)
+                                };
+                                let ao_t = up.cross(n_hi).norm();
+                                let ao_b = n_hi.cross(ao_t).norm();
+                                let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f64
+                                    * (std::f64::consts::TAU / 65536.0);
+                                let (ss, cs) = spin.sin_cos();
+                                let mut hits = 0usize;
+                                for d in &hemi_dirs {
+                                    let rx = d.x * cs - d.y * ss;
+                                    let ry = d.x * ss + d.y * cs;
+                                    let world_dir = (ao_t * rx + ao_b * ry + n_hi * d.z).norm();
+                                    if bvh.any_hit(ao_orig, world_dir, ray_eps * 0.5, ao_radius) {
+                                        hits += 1;
+                                    }
+                                }
+                                1.0 - (hits as f64 / hemi_dirs.len() as f64)
+                            };
 
-                    let ao = if let Some(ref sdf) = sdf_opt {
-                        let feat = extract_ao_features(sdf, &bb, p_hi, n_hi, n_low, ao_radius);
-                        predict_sdf_ao(&feat)
-                    } else {
-                        let ao_orig = p_hi + n_hi * ray_eps;
-                        let up = if n_hi.z.abs() < 0.9 {
-                            Vec3::new(0.0, 0.0, 1.0)
-                        } else {
-                            Vec3::new(1.0, 0.0, 0.0)
-                        };
-                        let ao_t = up.cross(n_hi).norm();
-                        let ao_b = n_hi.cross(ao_t).norm();
-                        let spin = ((px.wrapping_mul(73856093) ^ py.wrapping_mul(19349663)) & 0xFFFF) as f64
-                            * (std::f64::consts::TAU / 65536.0);
-                        let (ss, cs) = spin.sin_cos();
-                        let mut hits = 0usize;
-                        for d in &hemi_dirs {
-                            let rx = d.x * cs - d.y * ss;
-                            let ry = d.x * ss + d.y * cs;
-                            let world_dir = (ao_t * rx + ao_b * ry + n_hi * d.z).norm();
-                            if bvh.any_hit(ao_orig, world_dir, ray_eps * 0.5, ao_radius) {
-                                hits += 1;
+                            let ao_u8 = (ao.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            l_ao[idx * 3] = ao_u8;
+                            l_ao[idx * 3 + 1] = ao_u8;
+                            l_ao[idx * 3 + 2] = ao_u8;
+
+                            let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
+                                high.tri_material(hi_ti)
+                                    .map(|m| (m.roughness as f64, m.metallic as f64))
+                                    .unwrap_or((0.6, 0.1))
+                            } else {
+                                low.tri_material(bt.ti)
+                                    .map(|m| (m.roughness as f64, m.metallic as f64))
+                                    .unwrap_or((0.6, 0.1))
+                            };
+                            l_orm[idx * 3] = ao_u8;
+                            l_orm[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            l_orm[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                            if !l_mask[idx] {
+                                l_mask[idx] = true;
+                                l_baked += 1;
+                                l_ao_sum += ao;
+                                l_nrm_sum += nz.clamp(-1.0, 1.0).acos().to_degrees();
                             }
                         }
-                        1.0 - (hits as f64 / hemi_dirs.len() as f64)
-                    };
-
-                    let ao_u8 = (ao.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    l_ao[idx * 3] = ao_u8;
-                    l_ao[idx * 3 + 1] = ao_u8;
-                    l_ao[idx * 3 + 2] = ao_u8;
-
-                    let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
-                        high.tri_material(hi_ti)
-                            .map(|m| (m.roughness as f64, m.metallic as f64))
-                            .unwrap_or((0.6, 0.1))
-                    } else {
-                        low.tri_material(bt.ti)
-                            .map(|m| (m.roughness as f64, m.metallic as f64))
-                            .unwrap_or((0.6, 0.1))
-                    };
-                    l_orm[idx * 3] = ao_u8;
-                    l_orm[idx * 3 + 1] = (rough.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    l_orm[idx * 3 + 2] = (metal.clamp(0.0, 1.0) * 255.0).round() as u8;
-
-                    if !l_mask[idx] {
-                        l_mask[idx] = true;
-                        l_baked += 1;
-                        l_ao_sum += ao;
-                        l_nrm_sum += nz.clamp(-1.0, 1.0).acos().to_degrees();
+                        w0 += bt.dw0_dx;
+                        w1 += bt.dw1_dx;
                     }
                 }
             }
         }
-        (l_norm, l_ao, l_orm, l_alb, l_mask, l_baked, l_ao_sum, l_nrm_sum)
-    });
+        (l_baked, l_ao_sum, l_nrm_sum)
+    };
 
-    let mut norm_rgb = Vec::with_capacity(w * h * 3);
-    let mut ao_rgb = Vec::with_capacity(w * h * 3);
-    let mut orm_rgb = Vec::with_capacity(w * h * 3);
-    let mut albedo_rgb = if bake_albedo { Some(Vec::with_capacity(w * h * 3)) } else { None };
-    let mut mask = Vec::with_capacity(w * h);
-    let mut baked_texels = 0usize;
-    let mut ao_sum = 0.0_f64;
-    let mut normal_delta_deg_sum = 0.0_f64;
-
-    for (ln, la, lo, lalb, lm, lb, lao_s, lnrm_s) in bands {
-        norm_rgb.extend_from_slice(&ln);
-        ao_rgb.extend_from_slice(&la);
-        orm_rgb.extend_from_slice(&lo);
-        if let (Some(ref mut dst), Some(src)) = (&mut albedo_rgb, lalb) {
-            dst.extend_from_slice(&src);
+    let (baked_texels, ao_sum, normal_delta_deg_sum) = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = crate::parallel::worker_count().min((h + 15) / 16).max(1);
+            if workers <= 1 {
+                bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask)
+            } else {
+                let rows_per = (h + workers - 1) / workers;
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    let mut rem_norm = norm_rgb.as_mut_slice();
+                    let mut rem_ao = ao_rgb.as_mut_slice();
+                    let mut rem_orm = orm_rgb.as_mut_slice();
+                    let mut rem_alb = albedo_rgb.as_deref_mut();
+                    let mut rem_mask = mask.as_mut_slice();
+                    let mut ys = 0usize;
+                    while ys < h {
+                        let ye = (ys + rows_per).min(h);
+                        let rows = ye - ys;
+                        let px_cnt = rows * w;
+                        let rgb_cnt = px_cnt * 3;
+                        let (cn, rn) = rem_norm.split_at_mut(rgb_cnt);
+                        rem_norm = rn;
+                        let (ca, ra) = rem_ao.split_at_mut(rgb_cnt);
+                        rem_ao = ra;
+                        let (co, ro) = rem_orm.split_at_mut(rgb_cnt);
+                        rem_orm = ro;
+                        let (cm, rm) = rem_mask.split_at_mut(px_cnt);
+                        rem_mask = rm;
+                        let calb = if let Some(sl) = rem_alb.take() {
+                            let (c, r) = sl.split_at_mut(rgb_cnt);
+                            rem_alb = Some(r);
+                            Some(c)
+                        } else {
+                            None
+                        };
+                        let f = &bake_chunk;
+                        handles.push(s.spawn(move || f(ys, ye, cn, ca, co, calb, cm)));
+                        ys = ye;
+                    }
+                    let mut tb = 0usize;
+                    let mut ta = 0.0f64;
+                    let mut tn = 0.0f64;
+                    for hnd in handles {
+                        let (b, a, n) = hnd.join().unwrap();
+                        tb += b;
+                        ta += a;
+                        tn += n;
+                    }
+                    (tb, ta, tn)
+                })
+            }
         }
-        mask.extend_from_slice(&lm);
-        baked_texels += lb;
-        ao_sum += lao_s;
-        normal_delta_deg_sum += lnrm_s;
-    }
+        #[cfg(target_arch = "wasm32")]
+        {
+            bake_chunk(0, h, &mut norm_rgb, &mut ao_rgb, &mut orm_rgb, albedo_rgb.as_deref_mut(), &mut mask)
+        }
+    };
 
     // Flood-fill gutter dilation (8 passes) so mipmaps never bleed background seams
     dilate_gutter(

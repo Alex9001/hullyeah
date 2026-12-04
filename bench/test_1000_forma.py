@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import shutil
 import statistics
 import subprocess
 import sys
@@ -29,7 +30,11 @@ import trimesh
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HULLYEAH_BIN = Path(os.environ.get("HULLYEAH_BIN", str(REPO_ROOT / "target/release/hullyeah")))
-FORMA_BIN = Path(os.environ.get("FORMA_BIN", "/Users/samuelzeller/conductor/forma/target/release/forma"))
+FORMA_BIN = Path(
+    os.environ.get("FORMA_BIN")
+    or shutil.which("forma")
+    or str(REPO_ROOT.parent / "forma/target/release/forma")
+)
 
 
 def fnum(x: float) -> str:

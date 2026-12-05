@@ -6,7 +6,7 @@
 
 use crate::ao_policy::eval_sdf_ao_fast;
 use crate::bvh::TriBvh;
-use crate::io::encode_png;
+use crate::io::{baked_corner_normals, encode_png};
 use crate::math::{Aabb, Vec2, Vec3};
 use crate::mesh::{BakeReport, Mesh};
 use crate::parallel::{fx_map, par_chunks_mut};
@@ -354,20 +354,8 @@ pub fn bake_pbr_maps_with_options(
     let ao_radius = diag * 0.40;
     let ray_eps = diag * 4.0e-3;
 
-    // Smooth area-weighted vertex normals on low-poly mesh
-    let mut low_vnorms = vec![Vec3::ZERO; low.verts.len()];
-    for &t in &low.tris {
-        let n = (low.verts[t[1]] - low.verts[t[0]]).cross(low.verts[t[2]] - low.verts[t[0]]);
-        low_vnorms[t[0]] = low_vnorms[t[0]] + n;
-        low_vnorms[t[1]] = low_vnorms[t[1]] + n;
-        low_vnorms[t[2]] = low_vnorms[t[2]] + n;
-    }
-    for n in &mut low_vnorms {
-        *n = if n.len_sq() > 1e-18 { n.norm() } else { Vec3::new(0.0, 0.0, 1.0) };
-    }
-
-    // Shared area-weighted per-seam-vertex tangent basis (identical to glTF TANGENT VEC4 export!)
-    let corner_tangents = compute_seam_tangents(&low.verts, &low.tris, &low.uvs, &low_vnorms);
+    let corner_normals = baked_corner_normals(&low.verts, &low.tris);
+    let corner_tangents = compute_seam_tangents(&low.verts, &low.tris, &low.uvs, &corner_normals);
 
     // Enable albedo baking whenever `high` has per-material/mesh albedo textures + UVs, vertex colors,
     // or >1 distinct PBR material (collapsing multi-material Forma assemblies into 1 draw call!).
@@ -434,9 +422,9 @@ pub fn bake_pbr_maps_with_options(
             p0: low.verts[t[0]],
             p1: low.verts[t[1]],
             p2: low.verts[t[2]],
-            n0: low_vnorms[t[0]],
-            n1: low_vnorms[t[1]],
-            n2: low_vnorms[t[2]],
+            n0: corner_normals[ti][0],
+            n1: corner_normals[ti][1],
+            n2: corner_normals[ti][2],
             t0,
             t1,
             t2,
@@ -912,6 +900,13 @@ fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// UV seams and hard normal seams both require separate glTF vertices and tangent sums.
+pub(crate) fn seam_key(vertex: usize, uv: Vec2, normal: Vec3) -> (usize, [i32; 2], [i32; 3]) {
+    let uv = [uv.x, uv.y].map(|c| (c * 1e4).round() as i32);
+    let normal = [normal.x, normal.y, normal.z].map(|c| (c * 1e6).round() as i32);
+    (vertex, uv, normal)
+}
+
 /// Compute area-weighted per-seam-vertex orthonormal tangent frames `(tangent, handedness)`
 /// in glTF UV space. Shared verbatim between `bake_pbr_maps_with_mode` and `export_glb` so baked
 /// normal maps align seamlessly with vertex-interpolated glTF `TANGENT` attributes.
@@ -919,9 +914,9 @@ pub(crate) fn compute_seam_tangents(
     verts: &[Vec3],
     tris: &[[usize; 3]],
     tri_uvs: &[[Vec2; 3]],
-    v_norms: &[Vec3],
+    normals: &[[Vec3; 3]],
 ) -> Vec<[(Vec3, f64); 3]> {
-    let mut key_map = fx_map::<(usize, i32, i32), usize>(verts.len() * 2);
+    let mut key_map = fx_map(verts.len() * 2);
     let mut acc_t: Vec<Vec3> = Vec::new();
     let mut acc_b: Vec<Vec3> = Vec::new();
     let mut acc_n: Vec<Vec3> = Vec::new();
@@ -944,12 +939,12 @@ pub(crate) fn compute_seam_tangents(
         for k in 0..3 {
             let vi = t[k];
             let uv = u3[k];
-            let key = (vi, (uv.x * 1e4).round() as i32, (uv.y * 1e4).round() as i32);
+            let key = seam_key(vi, uv, normals[ti][k]);
             let id = *key_map.entry(key).or_insert_with(|| {
                 let nid = acc_t.len();
                 acc_t.push(Vec3::ZERO);
                 acc_b.push(Vec3::ZERO);
-                acc_n.push(v_norms[vi]);
+                acc_n.push(normals[ti][k]);
                 nid
             });
             acc_t[id] = acc_t[id] + wt;
@@ -1148,5 +1143,30 @@ fn dilate_gutter(
             mask[wp.idx] = true;
         }
         std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_uv_at_a_right_angle_has_two_tangent_frames() {
+        let verts = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let faces = [[0, 1, 2], [0, 3, 1]];
+        let uvs = [[Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]; 2];
+        let normals = baked_corner_normals(&verts, &faces);
+        let frames = compute_seam_tangents(&verts, &faces, &uvs, &normals);
+        assert!(normals[0][0].z > 0.99999 && normals[1][0].y > 0.99999);
+        assert_ne!(
+            seam_key(0, Vec2::ZERO, normals[0][0]),
+            seam_key(0, Vec2::ZERO, normals[1][0])
+        );
+        assert!(frames[0][0].0.x > 0.99999 && frames[1][0].0.z > 0.99999);
     }
 }

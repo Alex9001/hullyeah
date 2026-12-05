@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
-use crate::bake::{compute_seam_tangents, linear_to_srgb};
+use crate::bake::{compute_seam_tangents, linear_to_srgb, seam_key};
 use crate::form::compute_vertex_mean_curvature;
 use crate::math::{Mat4, Vec2, Vec3};
 use crate::mesh::{AssetState, Mesh, PbrMaterial, Texture2D};
@@ -1011,22 +1011,11 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
         let mut min_p = [f32::INFINITY; 3];
         let mut max_p = [f32::NEG_INFINITY; 3];
 
-        // Compute smooth area-weighted vertex normals
-        let mut v_norms = vec![Vec3::ZERO; verts.len()];
-        for &t in tris {
-            let n = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
-            v_norms[t[0]] = v_norms[t[0]] + n;
-            v_norms[t[1]] = v_norms[t[1]] + n;
-            v_norms[t[2]] = v_norms[t[2]] + n;
-        }
-        for n in &mut v_norms {
-            *n = n.norm();
-        }
-
         if let Some(t_uvs) = tri_uvs {
             // Use the exact same area-weighted seam tangent basis as `bake_pbr_maps_with_mode`!
-            let corner_t = compute_seam_tangents(verts, tris, t_uvs, &v_norms);
-            let mut key_map: std::collections::HashMap<(usize, i32, i32), u32> = std::collections::HashMap::with_capacity(verts.len() * 2);
+            let corner_normals = baked_corner_normals(verts, tris);
+            let corner_t = compute_seam_tangents(verts, tris, t_uvs, &corner_normals);
+            let mut key_map = std::collections::HashMap::with_capacity(verts.len() * 2);
 
             for (ti, &t) in tris.iter().enumerate() {
                 let gltf_m = tri_mats
@@ -1039,11 +1028,12 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
                     let vi = t[k];
                     let uv = u3[k];
                     let (tv, w) = corner_t[ti][k];
-                    let key = (vi, (uv.x * 1e4).round() as i32, (uv.y * 1e4).round() as i32);
+                    let normal = corner_normals[ti][k];
+                    let key = seam_key(vi, uv, normal);
                     let idx = *key_map.entry(key).or_insert_with(|| {
                         let id = (positions.len() / 3) as u32;
                         let p = to_yup(verts[vi]);
-                        let n = to_yup(v_norms[vi]);
+                        let n = to_yup(normal);
                         let ty = to_yup(tv);
                         for ax in 0..3 {
                             min_p[ax] = min_p[ax].min(p[ax]);
@@ -1061,6 +1051,18 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
             }
         } else {
             // Pure indexed shared vertices (watertight & strictly convex in trimesh / PhysX / Godot!)
+            // Compute smooth area-weighted vertex normals
+            let mut v_norms = vec![Vec3::ZERO; verts.len()];
+            for &t in tris {
+                let n = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
+                v_norms[t[0]] = v_norms[t[0]] + n;
+                v_norms[t[1]] = v_norms[t[1]] + n;
+                v_norms[t[2]] = v_norms[t[2]] + n;
+            }
+            for n in &mut v_norms {
+                *n = n.norm();
+            }
+
             for (vi, &v) in verts.iter().enumerate() {
                 let p = to_yup(v);
                 let n = to_yup(v_norms[vi]);
@@ -2570,6 +2572,11 @@ enum StudioLens {
     Zebra,
     ContactAo,
     CurvatureH,
+}
+
+/// Use the same 42-degree crease as the studio and zebra renderers.
+pub(crate) fn baked_corner_normals(verts: &[Vec3], tris: &[[usize; 3]]) -> Vec<[Vec3; 3]> {
+    compute_crease_corner_normals(verts, tris, 42.0_f64.to_radians().cos())
 }
 
 /// Compute crease-aware smooth corner normals (`[n0, n1, n2]` per triangle):

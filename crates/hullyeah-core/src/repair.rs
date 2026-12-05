@@ -556,15 +556,31 @@ pub fn fix_normals(mesh: &mut Mesh) {
     if n == 0 {
         return;
     }
+    // GLB splits vertices at shading seams. Join those corners for adjacency without
+    // changing render vertices, UVs, or the topology of neighboring named parts.
+    let mut topology = HashMap::new();
+    let mut edge_tris = Vec::with_capacity(n);
+    for (ti, tri) in mesh.tris.iter().enumerate() {
+        let part = mesh.tri_part.get(ti).copied().unwrap_or_default();
+        edge_tris.push(tri.map(|vi| {
+            let p = mesh.verts[vi];
+            let bits = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+            let key = (part, bits(p.x), bits(p.y), bits(p.z));
+            let next = topology.len();
+            *topology.entry(key).or_insert(next)
+        }));
+    }
+
     // Map undirected edge -> list of (tri_idx, directed_u, directed_v)
     let mut edge_map: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::with_capacity(n * 2);
-    for (ti, &t) in mesh.tris.iter().enumerate() {
+    for (ti, &t) in edge_tris.iter().enumerate() {
         for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let key = if u < v { (u, v) } else { (v, u) };
             edge_map.entry(key).or_default().push((ti, u, v));
         }
     }
 
+    let mut open = vec![false; n];
     let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
     for list in edge_map.values() {
         if list.len() == 2 {
@@ -574,7 +590,15 @@ pub fn fix_normals(mesh: &mut Mesh) {
             let same_dir = u0 == u1 && v0 == v1;
             adj[t0].push((t1, same_dir));
             adj[t1].push((t0, same_dir));
+        } else {
+            for &(ti, _, _) in list {
+                open[ti] = true;
+            }
         }
+    }
+
+    for neighbors in &mut adj {
+        neighbors.sort_unstable();
     }
 
     let mut visited = vec![false; n];
@@ -609,6 +633,10 @@ pub fn fix_normals(mesh: &mut Mesh) {
             }
         }
 
+        // Signed volume only decides orientation for closed components.
+        if comp.iter().any(|&ti| open[ti]) {
+            continue;
+        }
         // Compute translation-invariant component signed volume around component centroid
         let mut c_sum = Vec3::ZERO;
         for &ti in &comp {
@@ -1351,4 +1379,33 @@ pub fn decimate_qem(mesh: &mut Mesh, target_tris: usize) {
     mesh.tri_part = out_parts;
     mesh.colors = colors;
     compact_unused_verts(mesh);
+}
+
+
+#[cfg(test)]
+mod winding_tests {
+    use super::*;
+
+    #[test]
+    fn normal_repair_connects_split_glb_corners() {
+        let points = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mut mesh = Mesh::new("split tetrahedron");
+        let outward = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        for (i, face) in outward.iter().enumerate() {
+            let start = mesh.verts.len();
+            mesh.verts.extend(face.iter().map(|&v| points[v]));
+            let mut emitted = [start, start + 1, start + 2];
+            if i == 0 {
+                emitted.swap(1, 2);
+            }
+            mesh.tris.push(emitted);
+        }
+        fix_normals(&mut mesh);
+        let center = Vec3::new(0.25, 0.25, 0.25);
+        assert_eq!(mesh.verts.len(), 12);
+        for t in mesh.tris {
+            let [a, b, c] = t.map(|v| mesh.verts[v]);
+            assert!((b - a).cross(c - a).dot(a - center) > 0.0);
+        }
+    }
 }

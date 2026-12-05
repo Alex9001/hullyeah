@@ -7,9 +7,9 @@ description: Condition, repair, decimate, UV-pack, generate LODs, and compute co
 
 Zero-dependency pure-Rust/WASM headless mesh pipeline (`eval`, `inspect`, `tx`, `export`).
 
-## Rigid assembly goal planner
+## Cross-engine goal planner
 
-Use Hullyeah directly for mesh conditioning. When a rigid assembly also needs animation and renders, request `animated` or `preview` through the gateway. Its default conditioning preserves named parts, bakes material maps and attaches per-part collision hulls. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+For conditioning, define a Hullyeah product with an existing mesh input or a reference to another producer. Request its output alone or alongside other goals through `achieve`. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
 
 ## MCP Setup (Zero-Install)
 ```json

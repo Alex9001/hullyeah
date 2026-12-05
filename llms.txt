@@ -2,7 +2,7 @@
 
 > Pure-Rust / WASM zero-dependency headless 3D scan & GenAI mesh conditioner, repair, QEM decimation, UV atlas, LOD & CoACD-style convex collision hull engine for AI agents.
 
-- [Rigid assembly goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md): Use Hullyeah with Forma, BoneDry and Jolteon for textured rigid assemblies.
+- [Cross-engine goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md): Request named products from one engine or combine compatible producers in any dependency order.
 - Repository: https://github.com/wrong-nebula/hullyeah
 - npm package: `hullyeah-3d` (CLI `hullyeah-3d`, MCP `hullyeah-3d-mcp`, zero-import `wasm/hullyeah.wasm`)
 - Inputs: `.glb` (glTF 2.0 with scene-graph node transforms, `KHR_mesh_quantization`, `TEXCOORD_0`, `COLOR_0`, and embedded PNG `baseColorTexture`), `.obj` (with `vt` UVs), `.stl` (binary & ASCII), synthetic scan fixtures

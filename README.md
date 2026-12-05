@@ -10,11 +10,11 @@ Hullyeah replaces the ~1 GB **Blender + PyMeshLab + xatlas + CoACD + xNormal** c
 
 ---
 
-## Rigid assembly goal planner
+## Cross-engine goal planner
 
-Use Hullyeah directly to condition a mesh. For a moving assembly, the planner takes named geometry from [Forma](https://github.com/wrong-nebula/forma), runs Hullyeah to bake material maps and per-part collision hulls, binds the [BoneDry](https://github.com/wrong-nebula/bonedry) clip, and renders with [Jolteon](https://github.com/wrong-nebula/jolteon). A `scene_preview` can also include an environment through the optional [RootCause integration](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md#rootcause-environments).
+Start from an existing mesh to generate hulls or an inspection report. A conditioned mesh can also feed an animation or a render, regardless of where it was modeled. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
 
-The planner runs the stages needed for each goal and returns file paths with checks for baked maps, attached hulls and sampled poses when an animated asset is present. [Goal planner setup and example](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+Available engines include [Forma](https://github.com/wrong-nebula/forma) for geometry and CAD export, Hullyeah for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
 
 ## Measured Head-to-Head (`macOS arm64`)
 

@@ -136,9 +136,125 @@ fn painted_and_unpainted_primitives_keep_their_linear_factors() {
         .find(|t| mesh.colors[t[0]][1] == 0.)
         .unwrap();
     assert_eq!(mesh.colors[green[1]], [0., 32768. / 65535., 0., 1.]);
-    assert!(parse_glb(&mixed_primitives(false), "bad")
-        .unwrap_err()
-        .contains("COLOR_0"));
+    let non_normalized = parse_glb(&mixed_primitives(false), "non_normalized").unwrap();
+    assert_eq!(non_normalized.tris.len(), 3);
+    assert!(!non_normalized.has_colors());
+}
+
+fn build_glb(json_str: String, bin: Vec<u8>) -> Vec<u8> {
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let mut bin = bin;
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let mut out = b"glTF".to_vec();
+    for value in [
+        2u32,
+        (28 + json.len() + bin.len()) as u32,
+        json.len() as u32,
+        0x4E4F534A,
+    ] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend(json);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend(bin);
+    out
+}
+
+fn glb_with_float_colors(colors: [[f32; 4]; 3], color_extra: &str, count: usize) -> Vec<u8> {
+    let mut bin = Vec::new();
+    let positions = [[0.0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    for p in positions {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let valid_colors = [[0.25f32, 0.5, 0.75, 1.0]; 3];
+    for c in valid_colors {
+        for v in c {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for c in colors {
+        for v in c {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let json = format!(
+        r#"{{
+        "asset":{{"version":"2.0"}},"scenes":[{{"nodes":[0]}}],"scene":0,"nodes":[{{"mesh":0}}],
+        "meshes":[{{"primitives":[
+          {{"attributes":{{"POSITION":0,"COLOR_0":1}}}},
+          {{"attributes":{{"POSITION":0,"COLOR_0":2}}}}
+        ]}}],
+        "buffers":[{{"byteLength":{len}}}],
+        "bufferViews":[
+          {{"buffer":0,"byteOffset":0,"byteLength":36}},
+          {{"buffer":0,"byteOffset":36,"byteLength":48}},
+          {{"buffer":0,"byteOffset":84,"byteLength":48}}
+        ],
+        "accessors":[
+          {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+          {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC4"}},
+          {{"bufferView":2,"componentType":5126,"count":{count},"type":"VEC4"{color_extra}}}
+        ]}}"#,
+        len = bin.len()
+    );
+    build_glb(json, bin)
+}
+
+#[test]
+fn out_of_range_and_malformed_colors_still_load() {
+    let hdr = [
+        [-0.25, 1.25, 0.5, 1.5],
+        [0.25, 2.0, -0.5, 0.75],
+        [0.0, 1.0, 0.5, 1.0],
+    ];
+    let clamped = parse_glb(&glb_with_float_colors(hdr, "", 3), "hdr").unwrap();
+    assert_eq!(clamped.tris.len(), 2);
+    assert_eq!(&clamped.colors[0..3], &[[0.25, 0.5, 0.75, 1.0]; 3]);
+    assert_eq!(
+        &clamped.colors[3..6],
+        &[
+            [0.0, 1.0, 0.5, 1.0],
+            [0.25, 1.0, 0.0, 0.75],
+            [0.0, 1.0, 0.5, 1.0],
+        ]
+    );
+    for quantize in [false, true] {
+        let out = export_glb_with_options(
+            &AssetState {
+                mesh: clamped.clone(),
+                ..Default::default()
+            },
+            false,
+            quantize,
+        );
+        let reloaded = parse_glb(&out, "hdr_reloaded").unwrap();
+        assert_eq!(reloaded.tris.len(), 2);
+        assert!(reloaded.has_colors());
+    }
+
+    let malformed_cases = [
+        glb_with_float_colors([[0.5; 4]; 3], "", 2),
+        glb_with_float_colors(
+            [[0.5; 4]; 3],
+            r#","sparse":{"count":1,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":2}}"#,
+            3,
+        ),
+        glb_with_float_colors([[f32::NAN, 0.5, 0.5, 1.0], [0.5; 4], [0.5; 4]], "", 3),
+    ];
+    for bytes in malformed_cases {
+        let mesh = parse_glb(&bytes, "malformed").unwrap();
+        assert_eq!(mesh.tris.len(), 2);
+        assert_eq!(&mesh.colors[0..3], &[[0.25, 0.5, 0.75, 1.0]; 3]);
+        assert_eq!(&mesh.colors[3..6], &[[1.0; 4]; 3]);
+    }
 }
 
 #[test]

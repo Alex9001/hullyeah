@@ -223,49 +223,51 @@ fn available_elements(bytes: usize, element: usize, stride: usize) -> usize {
     if bytes < element { 0 } else { 1 + (bytes - element) / stride }
 }
 
-fn decode_glb_color(row: &[u8], width: usize) -> Result<[f32; 4], String> {
+fn decode_glb_color(row: &[u8], width: usize) -> Option<[f32; 4]> {
     let mut color = [1.0; 4];
     for (channel, bytes) in color.iter_mut().zip(row.chunks_exact(width)) {
         *channel = match width {
             1 => bytes[0] as f32 / 255.0,
             2 => u16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 65535.0,
-            _ => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            _ => {
+                let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if !v.is_finite() {
+                    return None;
+                }
+                v.clamp(0.0, 1.0)
+            }
         };
-        if !(0.0..=1.0).contains(channel) {
-            return Err("COLOR_0 contains a value outside [0,1]".into());
-        }
     }
-    Ok(color)
+    Some(color)
 }
 
 // A COLOR_0 accessor is a linear RGB(A) multiplier. RGB implies opaque alpha.
-fn read_glb_colors(acc: &JVal, views: &[JVal], bin: &[u8], vertices: usize) -> Result<Vec<[f32; 4]>, String> {
+// Malformed accessors return None so the primitive still loads unpainted.
+fn read_glb_colors(acc: &JVal, views: &[JVal], bin: &[u8], vertices: usize) -> Option<Vec<[f32; 4]>> {
     let channels = match acc.get("type").and_then(JVal::as_str) {
         Some("VEC3") => 3,
         Some("VEC4") => 4,
-        _ => return Err("COLOR_0 must be VEC3 or VEC4".into()),
+        _ => return None,
     };
     let normalized = matches!(acc.get("normalized"), Some(JVal::Bool(true)));
     let width = match (acc.get("componentType").and_then(JVal::as_usize), normalized) {
         (Some(5126), false) => 4,
         (Some(5123), true) => 2,
         (Some(5121), true) => 1,
-        _ => return Err("COLOR_0 needs floats or normalized unsigned bytes/shorts".into()),
+        _ => return None,
     };
     if acc.get("count").and_then(JVal::as_usize) != Some(vertices) || acc.get("sparse").is_some() {
-        return Err("COLOR_0 needs a dense accessor with one color per position".into());
+        return None;
     }
-    let view = acc.get("bufferView").and_then(JVal::as_usize).and_then(|i| views.get(i))
-        .ok_or("COLOR_0 missing bufferView")?;
+    let view = acc.get("bufferView").and_then(JVal::as_usize).and_then(|i| views.get(i))?;
     let view_start = view.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0);
-    let size = view.get("byteLength").and_then(JVal::as_usize).ok_or("COLOR_0 missing byteLength")?;
+    let size = view.get("byteLength").and_then(JVal::as_usize)?;
     let offset = acc.get("byteOffset").and_then(JVal::as_usize).unwrap_or(0);
     let elem = channels * width;
     let stride = view.get("byteStride").and_then(JVal::as_usize).unwrap_or(elem);
-    let data = bin.get(view_start..).and_then(|b| b.get(..size)).and_then(|b| b.get(offset..))
-        .ok_or("COLOR_0 outside bufferView")?;
+    let data = bin.get(view_start..)?.get(..size)?.get(offset..)?;
     if stride < elem || available_elements(data.len(), elem, stride) < vertices {
-        return Err("COLOR_0 outside bufferView or invalid stride".into());
+        return None;
     }
     data.chunks(stride).take(vertices).map(|row| decode_glb_color(&row[..elem], width)).collect()
 }
@@ -707,9 +709,12 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String> 
             }
 
             let base = mesh.verts.len();
-            if let Some(color_attr) = attrs.get("COLOR_0") {
-                let acc = color_attr.as_usize().and_then(|i| accessors.get(i)).ok_or("invalid COLOR_0 accessor")?;
-                let colors = read_glb_colors(acc, buffer_views, bin, v_count)?;
+            let prim_colors = attrs
+                .get("COLOR_0")
+                .and_then(JVal::as_usize)
+                .and_then(|i| accessors.get(i))
+                .and_then(|acc| read_glb_colors(acc, buffer_views, bin, v_count));
+            if let Some(colors) = prim_colors {
                 // Earlier primitives may have used only a material factor.
                 mesh.colors.resize(base, [1.0; 4]);
                 mesh.colors.extend(colors);
